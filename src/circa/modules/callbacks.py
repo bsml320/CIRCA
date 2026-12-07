@@ -70,3 +70,49 @@ class StopAfterLRReductions(L.Callback):
     def load_state_dict(self, state_dict):
         self.reductions = state_dict['reductions']
         self.previous_lr = state_dict['previous_lr']
+
+class EmbeddingCollector(L.Callback):
+    """Collect predictions directly into preallocated NumPy arrays."""
+
+    def __init__(self, n_obs):
+        super().__init__()
+        self.n_obs = n_obs
+        self.outputs = {}
+        self.seen = np.zeros(n_obs, dtype=bool)
+
+    def on_predict_batch_end(
+        self,
+        trainer,
+        pl_module,
+        outputs,
+        batch,
+        batch_idx,
+        dataloader_idx=0,
+    ):
+        idx = outputs['adata_idx'].detach().cpu().numpy()
+        self.seen[idx] = True
+
+        arrays = {
+            k.removesuffix('_emb'): outputs[k]
+            for k in ('cell_emb', 'state_emb', 'niche_emb')
+        }
+        arrays.update(outputs['extra_group_emb'])
+
+        for key, value in arrays.items():
+            arr = value.detach().float().cpu().numpy()
+
+            if key not in self.outputs:
+                self.outputs[key] = np.empty(
+                    (self.n_obs, arr.shape[1]),
+                    dtype=arr.dtype,
+                )
+
+            self.outputs[key][idx] = arr
+
+    def get_embeddings(self):
+        if not self.seen.all():
+            raise RuntimeError(
+                'Prediction did not cover every AnnData row'
+            )
+
+        return self.outputs

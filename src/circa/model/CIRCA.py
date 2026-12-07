@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torchmetrics.classification import BinaryAUROC
 import numpy as np
 import math
 from itertools import combinations
@@ -52,10 +53,10 @@ class CIRCAModel(L.LightningModule):
         self.batch_size = hparams['batch_size']
         self.mask_prop = hparams['mask_prop']
         self.slide_key = hparams['slide_key']
-        self.phi_share = bool(hparams.get("phi_share", False))
-        self.pool_neighbors = bool(hparams.get("pool_neighbors", False))
+        self.phi_share = bool(hparams.get("phi_share", True))
+        self.pool_neighbors = bool(hparams.get("pool_neighbors", True))
         self.log_sklearn_metrics = bool(hparams.get("log_sklearn_metrics", False))
-        self.embed_norm = bool(hparams.get("embed_norm", False))
+        self.embed_norm = bool(hparams.get("embed_norm", True))
         
         self.warmup_steps = int(hparams.get("warmup_steps", 1000))
 
@@ -71,6 +72,8 @@ class CIRCAModel(L.LightningModule):
 
         self.l1_lam = float(hparams.get("l1_lam", 0.001))
 
+        self.lr_step_factor = float(hparams.get("lr_step_factor", 0.25))
+
         self.sym_lam = float(hparams.get("sym_lam", 2 * self.l1_lam))
 
         self.state_lam = float(hparams.get("state_lam", 1.0))
@@ -78,7 +81,7 @@ class CIRCAModel(L.LightningModule):
         self.n_slides = hparams['num_slides']
         self.n_panels = hparams['num_panels']
 
-        self.block_size = int(hparams.get("block_size", 16))
+        self.block_size = int(hparams.get("block_size", 32))
 
         assert self.n_panels == hparams['panel_mask'].shape[0]
 
@@ -239,46 +242,50 @@ class CIRCAModel(L.LightningModule):
             self.zw = nn.Parameter(torch.zeros([self.num_groups, self.latent_dim, 2]))
 
             if self.phi_share:
-                self.pw = nn.Parameter(torch.ones([1, 2]))
-                self.pw.data[0,0] = 0.2
+                # self.pw = nn.Parameter(torch.zeros([1, 2]))
+                self.pw = nn.Parameter(0.01 * torch.ones([1, 2]))
+                # self.pw = nn.Parameter(torch.ones([1, 2]))
+                self.pw.data[0,0] *= 0.2
                 self.pb = nn.Parameter(torch.zeros([1]))
                 
             else:
-                self.pw = nn.Parameter(torch.ones([self.num_comb, 2]))
-                self.pw.data[:,0] = 0.2
+                # self.pw = nn.Parameter(torch.zeros([self.num_comb, 2]))
+                self.pw = nn.Parameter(0.01 * torch.ones([self.num_comb, 2]))
+                # self.pw = nn.Parameter(torch.ones([self.num_comb, 2]))
+                self.pw.data[:,0] *= 0.2
                 self.pb = nn.Parameter(torch.zeros([self.num_comb]))
 
-        elif self.phi_type == 'gauss-abs':
-            self.w = nn.Parameter(torch.zeros([self.latent_dim, self.latent_dim, 2, self.num_comb]))
-            self.zw = nn.Parameter(torch.zeros([self.num_groups, self.latent_dim, 2]))
+        # elif self.phi_type == 'gauss-abs':
+        #     self.w = nn.Parameter(torch.zeros([self.latent_dim, self.latent_dim, 2, self.num_comb]))
+        #     self.zw = nn.Parameter(torch.zeros([self.num_groups, self.latent_dim, 2]))
 
-            if self.phi_share:
-                self.pw = nn.Parameter(torch.ones([1, 2]))
-                self.pw.data[0,0] = -1.0
-                self.pb = nn.Parameter(torch.zeros([1]))
+        #     if self.phi_share:
+        #         self.pw = nn.Parameter(torch.ones([1, 2]))
+        #         self.pw.data[0,0] = -1.0
+        #         self.pb = nn.Parameter(torch.zeros([1]))
                 
-            else:
-                self.pw = nn.Parameter(torch.ones([self.num_comb, 2]))
-                self.pw.data[:,0] = -1.0
-                self.pb = nn.Parameter(torch.zeros([self.num_comb]))
+        #     else:
+        #         self.pw = nn.Parameter(torch.ones([self.num_comb, 2]))
+        #         self.pw.data[:,0] = -1.0
+        #         self.pb = nn.Parameter(torch.zeros([self.num_comb]))
 
-        elif self.phi_type == 'gauss-piecewise':
-            self.w = nn.Parameter(torch.zeros([self.latent_dim, self.latent_dim, 2, self.num_comb]))
-            self.zw = nn.Parameter(torch.zeros([self.num_groups, self.latent_dim, 2]))
+        # elif self.phi_type == 'gauss-piecewise':
+        #     self.w = nn.Parameter(torch.zeros([self.latent_dim, self.latent_dim, 2, self.num_comb]))
+        #     self.zw = nn.Parameter(torch.zeros([self.num_groups, self.latent_dim, 2]))
 
-            if self.phi_share:
-                self.phi_piecewise = ChannelwisePiecewiseLinear(
-                    slopes = [1.0, 0.1, 1.0], 
-                    intercepts = [-1.0, 1.0], 
-                    num_channels = 1
-                )
+        #     if self.phi_share:
+        #         self.phi_piecewise = ChannelwisePiecewiseLinear(
+        #             slopes = [1.0, 0.1, 1.0], 
+        #             intercepts = [-1.0, 1.0], 
+        #             num_channels = 1
+        #         )
                 
-            else:
-                self.phi_piecewise = ChannelwisePiecewiseLinear(
-                    slopes = [1.0, 0.1, 1.0], 
-                    intercepts = [-1.0, 1.0], 
-                    num_channels = self.num_comb
-                )
+        #     else:
+        #         self.phi_piecewise = ChannelwisePiecewiseLinear(
+        #             slopes = [1.0, 0.1, 1.0], 
+        #             intercepts = [-1.0, 1.0], 
+        #             num_channels = self.num_comb
+        #         )
 
         elif self.phi_type == 'gauss-mlp':
             self.w = nn.Parameter(torch.zeros([self.latent_dim, self.latent_dim, 2, self.num_comb]))
@@ -326,6 +333,9 @@ class CIRCAModel(L.LightningModule):
         self.gcarl_criterion = nn.BCEWithLogitsLoss(reduction='mean')
         self.state_criterion = nn.CrossEntropyLoss(reduction='mean')
 
+        self.compute_valid_auroc = False
+        self.valid_auroc = BinaryAUROC()
+
         self.initialize(self.seed)
 
 
@@ -343,38 +353,31 @@ class CIRCAModel(L.LightningModule):
                 if m.bias != None:
                     nn.init.constant_(m.bias, 0.0)
 
-        # if 'mlp' in self.phi_type:
-        #     for m in self.phi_nets.modules():
-        #         if isinstance(self.activation, nn.LeakyReLU):
-        #             nn.init.kaiming_normal_(m.weight, nonlinearity='leaky_relu', a=self.activation.negative_slope)
-        #             m.weight.data *= 0.1
-        #         elif isinstance(self.activation, nn.ReLU):
-        #             nn.init.kaiming_normal_(m.weight, nonlinearity='relu')
-        #             m.weight.data *= 0.1
-        #         else:
-        #             nn.init.xavier_normal_(m.weight)
-        #             m.weight.data *= 0.1
-        #         if m.bias != None:
-        #             nn.init.constant_(m.bias, 0.0)
+        if 'mlp' in self.phi_type:
+            for m in self.phi_nets.modules():
+                if isinstance(m, nn.Linear):
+                    nn.init.zeros_(m.weight)
+                    if m.bias != None:
+                        nn.init.uniform_(m.bias, -0.1, 0.1)
 
-        if self.embed_norm:
-            nn.init.orthogonal_(self.cell_net[0].net[-1].weight)
-            if self.pool_neighbors:
-                nn.init.orthogonal_(self.niche_net[-2].net[-1].weight)
-            else:
-                nn.init.orthogonal_(self.niche_net[0].net[-1].weight)
+        # if self.embed_norm:
+        #     nn.init.orthogonal_(self.cell_net[0].net[-1].weight)
+        #     if self.pool_neighbors:
+        #         nn.init.orthogonal_(self.niche_net[-2].net[-1].weight)
+        #     else:
+        #         nn.init.orthogonal_(self.niche_net[0].net[-1].weight)
     
-            for group_name, group_latent_dim in self.extra_group_latent_dims.items():
-                nn.init.orthogonal_(self.extra_group_nets[group_name][0].net[-1].weight)
-        else:
-            nn.init.orthogonal_(self.cell_net.net[-1].weight)
-            if self.pool_neighbors:
-                nn.init.orthogonal_(self.niche_net[-1].net[-1].weight)
-            else:
-                nn.init.orthogonal_(self.niche_net.net[-1].weight)
+        #     for group_name, group_latent_dim in self.extra_group_latent_dims.items():
+        #         nn.init.orthogonal_(self.extra_group_nets[group_name][0].net[-1].weight)
+        # else:
+        #     nn.init.orthogonal_(self.cell_net.net[-1].weight)
+        #     if self.pool_neighbors:
+        #         nn.init.orthogonal_(self.niche_net[-1].net[-1].weight)
+        #     else:
+        #         nn.init.orthogonal_(self.niche_net.net[-1].weight)
     
-            for group_name, group_latent_dim in self.extra_group_latent_dims.items():
-                nn.init.orthogonal_(self.extra_group_nets[group_name].net[-1].weight)
+        #     for group_name, group_latent_dim in self.extra_group_latent_dims.items():
+        #         nn.init.orthogonal_(self.extra_group_nets[group_name].net[-1].weight)
 
         # self.cell_net.net[-1].weight.data *= 0.01
         
@@ -878,7 +881,7 @@ class CIRCAModel(L.LightningModule):
             
         # l1_loss = torch.zeros(1, device=hz.device)
 
-        if self.phi_type=='gauss-maxout' or self.phi_type=='gauss-abs':
+        if self.phi_type=='gauss-maxout': # or self.phi_type=='gauss-abs':
             h_nonlin, _ = torch.max(self.pw[None, None, None, :, :] * (hz[:,:,:,None,None] - self.pb[None, None, None,:,None]), dim=-1)
             
             h_nonlin = h_nonlin * self.group_latent_valid_mask[None,:,:,None]
@@ -900,12 +903,6 @@ class CIRCAModel(L.LightningModule):
                 z_a = hz[:, a, :]  # (N, D)
                 z_b = hz[:, b, :]  # (N, D)
 
-                # D_z_a = torch.diag(z_a.std(dim=0))
-                # D_z_b = torch.diag(z_b.std(dim=0))
-
-                # D_h_a = torch.diag(h_a.std(dim=0))
-                # D_h_b = torch.diag(h_b.std(dim=0))
-
                 if generate_permutation:
                     h_a = torch.cat([h_a, h_a[source_idx[:,:,a]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
                     h_b = torch.cat([h_b, h_b[source_idx[:,:,b]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
@@ -926,8 +923,6 @@ class CIRCAModel(L.LightningModule):
             
                 logits = logits + term_ab + term_ba
 
-                # l1_loss = l1_loss + smooth_abs(D_h_a @ W_ab @ D_z_b).mean() + smooth_abs(D_h_b @ W_ba @ D_z_a).mean()
-                
             # psi_hz = []
             psi_hz = torch.zeros_like(hz)
             for m in range(self.num_groups):
@@ -940,74 +935,66 @@ class CIRCAModel(L.LightningModule):
 
             logits += logits_z + self.b
 
-        elif self.phi_type == 'gauss-piecewise':
+        # elif self.phi_type == 'gauss-piecewise':
             
-            h_nonlin = self.phi_piecewise(hz[:,:,:,None])
+        #     h_nonlin = self.phi_piecewise(hz[:,:,:,None])
             
-            h_nonlin = h_nonlin * self.group_latent_valid_mask[None,:,:,None]
+        #     h_nonlin = h_nonlin * self.group_latent_valid_mask[None,:,:,None]
 
-            hz_nonlin = torch.empty((B, 2, self.latent_dim, self.num_comb), device=hz.device)
+        #     hz_nonlin = torch.empty((B, 2, self.latent_dim, self.num_comb), device=hz.device)
             
-            for c, (a, b) in enumerate(self.group_pair_indices):
+        #     for c, (a, b) in enumerate(self.group_pair_indices):
                 
-                if self.phi_share:
-                    h_a = h_nonlin[:, a, :, 0]  # (N, D)
-                    h_b = h_nonlin[:, b, :, 0]  # (N, D)
-                else:
-                    h_a = h_nonlin[:, a, :, c]  # (N, D)
-                    h_b = h_nonlin[:, b, :, c]  # (N, D)
+        #         if self.phi_share:
+        #             h_a = h_nonlin[:, a, :, 0]  # (N, D)
+        #             h_b = h_nonlin[:, b, :, 0]  # (N, D)
+        #         else:
+        #             h_a = h_nonlin[:, a, :, c]  # (N, D)
+        #             h_b = h_nonlin[:, b, :, c]  # (N, D)
 
-                hz_nonlin[:, 0, :, c] = h_a
-                hz_nonlin[:, 1, :, c] = h_b
+        #         hz_nonlin[:, 0, :, c] = h_a
+        #         hz_nonlin[:, 1, :, c] = h_b
 
-                z_a = hz[:, a, :]  # (N, D)
-                z_b = hz[:, b, :]  # (N, D)
+        #         z_a = hz[:, a, :]  # (N, D)
+        #         z_b = hz[:, b, :]  # (N, D)
 
-                # D_z_a = torch.diag(z_a.std(dim=0))
-                # D_z_b = torch.diag(z_b.std(dim=0))
-
-                # D_h_a = torch.diag(h_a.std(dim=0))
-                # D_h_b = torch.diag(h_b.std(dim=0))
-
-                if generate_permutation:
-                    h_a = torch.cat([h_a, h_a[source_idx[:,:,a]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
-                    h_b = torch.cat([h_b, h_b[source_idx[:,:,b]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
+        #         if generate_permutation:
+        #             h_a = torch.cat([h_a, h_a[source_idx[:,:,a]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
+        #             h_b = torch.cat([h_b, h_b[source_idx[:,:,b]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
     
-                    z_a = torch.cat([z_a, z_a[source_idx[:,:,a]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
-                    z_b = torch.cat([z_b, z_b[source_idx[:,:,b]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
+        #             z_a = torch.cat([z_a, z_a[source_idx[:,:,a]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
+        #             z_b = torch.cat([z_b, z_b[source_idx[:,:,b]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
             
-                W_ab = self.w[:, :, 0, c]  # (D, D)
-                W_ba = self.w[:, :, 1, c]  # (D, D)
+        #         W_ab = self.w[:, :, 0, c]  # (D, D)
+        #         W_ba = self.w[:, :, 1, c]  # (D, D)
                 
-                # Equivalent to:
-                # torch.sum(W_ab[None] * (h_a[:, :, None] * z_b[:, None, :]), dim=[1, 2])
-                term_ab = (h_a @ W_ab * z_b).sum(dim=1)
+        #         # Equivalent to:
+        #         # torch.sum(W_ab[None] * (h_a[:, :, None] * z_b[:, None, :]), dim=[1, 2])
+        #         term_ab = (h_a @ W_ab * z_b).sum(dim=1)
             
-                # Equivalent to:
-                # torch.sum(W_ba[None] * (h_b[:, :, None] * z_a[:, None, :]), dim=[1, 2])
-                term_ba = (h_b @ W_ba * z_a).sum(dim=1)
+        #         # Equivalent to:
+        #         # torch.sum(W_ba[None] * (h_b[:, :, None] * z_a[:, None, :]), dim=[1, 2])
+        #         term_ba = (h_b @ W_ba * z_a).sum(dim=1)
             
-                logits = logits + term_ab + term_ba
+        #         logits = logits + term_ab + term_ba
 
-                # l1_loss = l1_loss + smooth_abs(D_h_a @ W_ab @ D_z_b).mean() + smooth_abs(D_h_b @ W_ba @ D_z_a).mean()
-
-            # psi_hz = []
-            psi_hz = torch.zeros_like(hz)
-            for m in range(self.num_groups):
-                if self.phi_share:
-                    # psi_hz.append(self.psi_nets[m](torch.cat([hz[:,m,:], hp[:,m,:]], dim=1)).unsqueeze(1))
-                    psi_hz[:,m,self.group_latent_valid_mask[m]] = self.psi_nets[m](torch.cat([hz[:,m,:], h_nonlin[:,m,:].squeeze()], dim=1))[:,self.group_latent_valid_mask[m]]
-                else:
-                    # psi_hz.append(self.psi_nets[m](torch.cat([hz[:,m,:], F.tanh(hz[:,m,:])], dim=1)).unsqueeze(1))
-                    psi_hz[:,m,self.group_latent_valid_mask[m]] = self.psi_nets[m](torch.cat([hz[:,m,:], F.tanh(hz[:,m,:])], dim=1))[:,self.group_latent_valid_mask[m]]
+        #     # psi_hz = []
+        #     psi_hz = torch.zeros_like(hz)
+        #     for m in range(self.num_groups):
+        #         if self.phi_share:
+        #             # psi_hz.append(self.psi_nets[m](torch.cat([hz[:,m,:], hp[:,m,:]], dim=1)).unsqueeze(1))
+        #             psi_hz[:,m,self.group_latent_valid_mask[m]] = self.psi_nets[m](torch.cat([hz[:,m,:], h_nonlin[:,m,:].squeeze()], dim=1))[:,self.group_latent_valid_mask[m]]
+        #         else:
+        #             # psi_hz.append(self.psi_nets[m](torch.cat([hz[:,m,:], F.tanh(hz[:,m,:])], dim=1)).unsqueeze(1))
+        #             psi_hz[:,m,self.group_latent_valid_mask[m]] = self.psi_nets[m](torch.cat([hz[:,m,:], F.tanh(hz[:,m,:])], dim=1))[:,self.group_latent_valid_mask[m]]
 
 
-            if generate_permutation:
-                psi_hz = torch.cat([psi_hz, psi_hz[source_idx, [m for m in range(self.num_groups)]].reshape(self.n_perms * B, self.num_groups, self.latent_dim)], dim=0)
+        #     if generate_permutation:
+        #         psi_hz = torch.cat([psi_hz, psi_hz[source_idx, [m for m in range(self.num_groups)]].reshape(self.n_perms * B, self.num_groups, self.latent_dim)], dim=0)
 
-            logits_z = torch.sum(self.zw[None, :, :, 0] * psi_hz ** 2 + self.zw[None, :, :, 1] * psi_hz, dim=[1, 2])
+        #     logits_z = torch.sum(self.zw[None, :, :, 0] * psi_hz ** 2 + self.zw[None, :, :, 1] * psi_hz, dim=[1, 2])
 
-            logits += logits_z + self.b
+        #     logits += logits_z + self.b
 
         elif self.phi_type=='gauss-mlp':
 
@@ -1054,12 +1041,6 @@ class CIRCAModel(L.LightningModule):
                 z_a = hz[:, a, :]  # (N, D)
                 z_b = hz[:, b, :]  # (N, D)
 
-                # D_z_a = torch.diag(z_a.std(dim=0))
-                # D_z_b = torch.diag(z_b.std(dim=0))
-
-                # D_h_a = torch.diag(h_a.std(dim=0))
-                # D_h_b = torch.diag(h_b.std(dim=0))
-
                 if generate_permutation:
                     h_a = torch.cat([h_a, h_a[source_idx[:,:,a]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
                     h_b = torch.cat([h_b, h_b[source_idx[:,:,b]].reshape(self.n_perms * B, self.latent_dim)], dim=0)
@@ -1080,8 +1061,6 @@ class CIRCAModel(L.LightningModule):
             
                 logits = logits + term_ab + term_ba
 
-                # l1_loss = l1_loss + smooth_abs(D_h_a @ W_ab @ D_z_b).mean() + smooth_abs(D_h_b @ W_ba @ D_z_a).mean()
-                
             # psi_hz = []
             psi_hz = torch.zeros_like(hz)
             for m in range(self.num_groups):
@@ -1153,7 +1132,7 @@ class CIRCAModel(L.LightningModule):
 
         logits_state = logits[1].masked_fill(~valid, float("-inf"))
 
-        logits_state = logits[1].masked_fill(torch.eye(2 * B, dtype=torch.bool, device=logits[1].device), float("-inf"))
+        logits_state = logits_state.masked_fill(torch.eye(2 * B, dtype=torch.bool, device=logits[1].device), float("-inf"))
 
         # state_loss = 0.5 * self.state_criterion(logits_state, labels) + 0.5 * self.state_criterion(logits_state.T, labels)
         state_loss = self.state_criterion(logits_state, labels)
@@ -1277,7 +1256,7 @@ class CIRCAModel(L.LightningModule):
 
         logits_state = logits[1].masked_fill(~valid, float("-inf"))
 
-        logits_state = logits[1].masked_fill(torch.eye(2 * B, dtype=torch.bool, device=logits[1].device), float("-inf"))
+        logits_state = logits_state.masked_fill(torch.eye(2 * B, dtype=torch.bool, device=logits[1].device), float("-inf"))
 
         state_loss = self.state_criterion(logits_state, labels)
 
@@ -1298,7 +1277,22 @@ class CIRCAModel(L.LightningModule):
 
         # l1_loss = smooth_abs(self.w).sum()
 
-        loss = gcarl_loss + self.state_lam * state_loss + self.l1_lam * compute_lambda(self.global_step, self.warmup_steps, self.trainer.estimated_stepping_batches, gamma=5) * l1_loss + self.sym_lam * sym_loss
+        if self.compute_valid_auroc:
+            self.valid_auroc.update(
+                logits[0].detach().float().sigmoid(),
+                gcarl_labels.long(),
+            )
+        
+            self.log(
+                'valid_auroc',
+                self.valid_auroc,
+                on_step=False,
+                on_epoch=True
+            )
+
+            loss = gcarl_loss + self.state_lam * state_loss + self.l1_lam * l1_loss + self.sym_lam * sym_loss
+        else:
+            loss = gcarl_loss + self.state_lam * state_loss + self.l1_lam * compute_lambda(self.global_step, self.warmup_steps, self.trainer.estimated_stepping_batches, gamma=5) * l1_loss + self.sym_lam * sym_loss
         
         self.log('valid_total_loss', loss, on_epoch=True)
 
@@ -1341,12 +1335,13 @@ class CIRCAModel(L.LightningModule):
             self.log('valid_state_f1', torch.tensor([f1_score(labels.detach().cpu().numpy(), pred.detach().cpu().numpy(), average='macro')]), on_epoch=True)
             self.log('valid_state_mcc', torch.tensor([matthews_corrcoef(labels.detach().cpu().numpy(), pred.detach().cpu().numpy())]), on_epoch=True)
 
-        # Extract and log the current learning rate
-        opt = self.optimizers()
-        current_lr = opt.param_groups[0]['lr']
-        
-        # on_epoch=True ensures the EarlyStopping callback can check it at epoch end
-        self.log("current_lr", current_lr, on_epoch=True, sync_dist=True)
+        if not self.compute_valid_auroc:
+            # Extract and log the current learning rate
+            opt = self.optimizers()
+            current_lr = opt.param_groups[0]['lr']
+            
+            # on_epoch=True ensures the EarlyStopping callback can check it at epoch end
+            self.log("current_lr", current_lr, on_epoch=True, sync_dist=True)
 
         if self.use_adv:
             self.log('valid_batch_loss', adv_loss, on_epoch=True)
@@ -1417,7 +1412,7 @@ class CIRCAModel(L.LightningModule):
             
             # 2. Plateau: Epoch-based metric monitoring
             plateau_sch = torch.optim.lr_scheduler.ReduceLROnPlateau(
-                optimizer, mode="min", patience=self.patience, factor=0.5, threshold=0
+                optimizer, mode="min", patience=self.patience, factor=self.lr_step_factor, threshold=0
             )
 
             scheduler_config = [
@@ -1433,7 +1428,7 @@ class CIRCAModel(L.LightningModule):
             
             # 2. Plateau: Epoch-based metric monitoring
             plateau_sch = torch.optim.lr_scheduler.ReduceLROnPlateau(
-                optimizer, mode="min", patience=self.patience, factor=0.5, threshold=0
+                optimizer, mode="min", patience=self.patience, factor=self.lr_step_factor, threshold=0
             )
 
             scheduler_config = [
@@ -1451,18 +1446,18 @@ class CIRCAModel(L.LightningModule):
             #     "interval": "step", 
             # }
             
-        elif self.opt_algo=='adamw_final':
-            optimizer = torch.optim.AdamW(self.parameters(), weight_decay=self.weight_decay, lr=self.learning_rate)
+        # elif self.opt_algo=='adamw_final':
+        #     optimizer = torch.optim.AdamW(self.parameters(), weight_decay=self.weight_decay, lr=self.learning_rate)
 
-            warmup = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=self.warmup_steps, last_epoch=-1)
-            decay = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.trainer.estimated_stepping_batches - self.warmup_steps, eta_min=0.01 * self.learning_rate)
+        #     warmup = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=self.warmup_steps, last_epoch=-1)
+        #     decay = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.trainer.estimated_stepping_batches - self.warmup_steps, eta_min=0.01 * self.learning_rate)
     
-            scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, [warmup, decay], milestones=[self.warmup_steps])
+        #     scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, [warmup, decay], milestones=[self.warmup_steps])
 
-            scheduler_config = {
-                "scheduler": scheduler,
-                "interval": "step", 
-            }
+        #     scheduler_config = {
+        #         "scheduler": scheduler,
+        #         "interval": "step", 
+        #     }
 
         return [optimizer], scheduler_config
 

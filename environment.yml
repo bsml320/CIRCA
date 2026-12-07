@@ -1,0 +1,21 @@
+name: circa_env_rsc
+channels:
+  - rapidsai
+  - conda-forge
+dependencies:
+  - python=3.12
+  - cuda-version=12.9
+  - cudf=26.10
+  - cuml=26.10
+  - cugraph=26.10
+  - cuvs=26.10
+  - cupy
+  - pytorch-gpu
+  - lightning
+  - captum
+  - scanpy
+  - squidpy
+  - jupyterlab
+  - pip
+  - pip:
+      - rapids-singlecell-cu12

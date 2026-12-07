@@ -269,7 +269,7 @@ class SpatialNeighborhoodDataset(Dataset):
         # print(f"ds_train slide_key is {self.slide_key}")
         
         # Build kwargs and ensure n_neighs is big enough when using kNN graphs
-        kwargs = {"coord_type": "generic", "library_key" : self.slide_key}
+        kwargs = {"library_key" : self.slide_key} # "coord_type": "generic", 
         if squidpy_kwargs:
             kwargs.update(squidpy_kwargs)
     
@@ -281,7 +281,7 @@ class SpatialNeighborhoodDataset(Dataset):
             # If they intended a radius graph, they'd typically pass radius in squidpy_kwargs.
             kwargs.setdefault("n_neighs", int(self.M))
     
-        sq.gr.spatial_neighbors(self.adata, **kwargs)
+        sq.gr.spatial_neighbors_knn(self.adata, **kwargs)
     
         if "spatial_distances" not in self.adata.obsp or self.adata.obsp["spatial_distances"] is None:
             raise RuntimeError("Expected adata.obsp['spatial_distances'] after squidpy.gr.spatial_neighbors.")
@@ -926,7 +926,7 @@ class SimulatedDataset(Dataset):
             return
     
         # Build kwargs and ensure n_neighs is big enough when using kNN graphs
-        kwargs = {"coord_type": "generic", "library_key" : None}
+        kwargs = {"library_key" : None} # "coord_type": "generic", 
         if squidpy_kwargs:
             kwargs.update(squidpy_kwargs)
     
@@ -938,7 +938,7 @@ class SimulatedDataset(Dataset):
             # If they intended a radius graph, they'd typically pass radius in squidpy_kwargs.
             kwargs.setdefault("n_neighs", int(self.M))
     
-        sq.gr.spatial_neighbors(self.adata, **kwargs)
+        sq.gr.spatial_neighbors_knn(self.adata, **kwargs)
     
         if "spatial_distances" not in self.adata.obsp or self.adata.obsp["spatial_distances"] is None:
             raise RuntimeError("Expected adata.obsp['spatial_distances'] after squidpy.gr.spatial_neighbors.")

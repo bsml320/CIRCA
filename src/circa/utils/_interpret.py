@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+from contextlib import contextmanager
+from functools import partial
 
 import torch
 import torch.nn as nn
@@ -13,1184 +15,2117 @@ from captum.attr import IntegratedGradients
 from circa.model.CIRCA import CIRCAModel, CIRCA_Wrapper, Cell_Embedding_Wrapper, Niche_Embedding_Wrapper, ExtraGroup_Embedding_Wrapper
 from circa.utils._torch import random_derangement_stratified
 
-def compute_integrated_gradients(model, datamodule, baseline=0, n_neighbors_contact=5, n_steps=50, internal_chunk_size=6400, device='cuda', reference_indices=None):
-    model = model.to(device)
-    model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))
-    cell_explainer = IntegratedGradients(Cell_Embedding_Wrapper(model).to(device))
-    niche_explainer = IntegratedGradients(Niche_Embedding_Wrapper(model).to(device))
+def _forward_logits(model, cell, neighbors, *extra_inputs):
+    """Return the discrimination logit for real observations."""
+    B = cell.size(0)
 
-    total_extra_group_input_dims = 0
-    
-    if model.extra_group_latent_dims:
-        extra_groups_explainers = {}
-        for group_name in model.extra_group_names:
-            total_extra_group_input_dims += model.extra_group_input_dims[group_name]
-            extra_groups_explainers[group_name] = IntegratedGradients(ExtraGroup_Embedding_Wrapper(model, group_name))
+    x = torch.cat(
+        [
+            cell.unsqueeze(1),
+            cell.unsqueeze(1),
+            neighbors,
+        ],
+        dim=1,
+    )
 
-    # 1. Configuration
-    latent_dimension_size = model.latent_dim
-
-    if reference_indices == None:
-        reference_indices = torch.arange(datamodule.adata.shape[0])
-
-    num_total_samples = len(reference_indices)
-
-    datamodule.setup("predict")
-    dataloader = datamodule.predict_dataloader()
-
-    # Container to hold final metrics
-    logit_attr = sparse.lil_array((num_total_samples, (model.n_neighbors + 1) * (model.input_dim + total_extra_group_input_dims)), dtype=np.float32)
-    cell_attr = [ sparse.lil_array((num_total_samples, model.input_dim), dtype=np.float32) for _ in range(model.latent_dim) ]
-    niche_attr = [ sparse.lil_array((num_total_samples, model.n_neighbors * model.input_dim), dtype=np.float32) for _ in range(model.latent_dim) ]
-
-    if model.extra_group_latent_dims:
-        extra_group_attr = {}
-        for group_name in model.extra_group_names:
-            extra_group_attr[group_name] = [ 
-                sparse.lil_array((num_total_samples, (model.n_neighbors + 1) * model.extra_group_input_dims[group_name]), dtype=np.float32) for _ in range(model.extra_group_latent_dims[group_name]) 
-            ]
-
-    for batch in iter(dataloader):
-        adata_idx, cell, neighbors, panel, slide_id, obs_feature_groups = model._unpack_batch(batch)
-
-        B = len(adata_idx)
-        
-        cell_inputs = cell.to(device=device).log1p()
-        niche_inputs = neighbors.to(device=device).log1p().reshape(B,-1)
-
-        all_inputs = [cell_inputs, niche_inputs]
-
-        if model.extra_group_latent_dims:
-            extra_group_inputs = {}
-            for group_name in model.extra_group_names:
-                extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
-                all_inputs.append(extra_group_inputs[group_name])
-
-        all_inputs = torch.cat(all_inputs, dim=1)
-
-        # Compute IG for just this mini-batch
-        batch_attributions = model_explainer.attribute(
-            inputs=all_inputs,
-            baselines=baseline,
-            target=None,
-            n_steps=n_steps,
-            internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+    obs_feature_groups = {
+        name: {
+            'cell': values[:, 0],
+            'neighbors': values[:, 1:],
+        }
+        for name, values in zip(
+            model.extra_group_names,
+            extra_inputs,
         )
-    
-        logit_attr[adata_idx] += batch_attributions.cpu().numpy()
-    
-        for dim_idx in range(model.latent_dim):
-            batch_cell_attributions = cell_explainer.attribute(
-                inputs=cell_inputs,
-                baselines=baseline,
-                target=None,
-                additional_forward_args=(dim_idx),
-                n_steps=n_steps,
-                internal_batch_size=internal_chunk_size # Must be >= external_batch_size
-            )
-    
-            cell_attr[dim_idx][adata_idx] += batch_cell_attributions.cpu().numpy()
-    
-            batch_niche_attributions = niche_explainer.attribute(
-                inputs=niche_inputs,
-                baselines=baseline,
-                target=None,
-                additional_forward_args=(dim_idx),
-                n_steps=n_steps,
-                internal_batch_size=internal_chunk_size # Must be >= external_batch_size
-            )
-    
-            niche_attr[dim_idx][adata_idx] += batch_niche_attributions.cpu().numpy()
+    }
 
-            if model.extra_group_latent_dims:
-                for group_name in model.extra_group_names:
-                    if dim_idx < model.extra_group_latent_dims[group_name]:
-                        batch_extra_group_attributions = extra_groups_explainers[group_name].attribute(
-                            inputs=extra_group_inputs[group_name],
-                            baselines=baseline,
-                            target=None,
-                            additional_forward_args=(dim_idx),
-                            n_steps=n_steps,
-                            internal_batch_size=internal_chunk_size # Must be >= external_batch_size
-                        )
-            
-                        extra_group_attr[group_name][dim_idx][adata_idx] += batch_extra_group_attributions.cpu().numpy()
+    logits, _, _, _ = model(
+        x=x,
+        obs_feature_groups=obs_feature_groups,
+        generate_permutation=False,
+    )
 
-    if model.extra_group_latent_dims:
-        return logit_attr, cell_attr, niche_attr, extra_group_attr
+    return logits[0]
+
+
+def _forward_cell(model, cell):
+    """Return all cell-level latent factors."""
+    return model.cell_net(model.backbone(cell))
+
+
+def _forward_niche(model, neighbors):
+    """Return all niche-level latent factors."""
+    hz = model.backbone(neighbors)
+
+    if not model.pool_neighbors:
+        hz = hz.reshape(hz.size(0), -1)
+
+    return model.niche_net(hz)
+
+
+def _forward_extra(model, inputs, group_name):
+    """Return all latent factors for an additional modality."""
+    inputs = inputs.reshape(inputs.size(0), -1)
+    return model.extra_group_nets[group_name](inputs)
+
+
+def _get_attribution_inputs(model, batch, device):
+    """Extract model inputs for Integrated Gradients."""
+    (
+        adata_idx,
+        cell,
+        neighbors,
+        panel,
+        slide_id,
+        obs_feature_groups,
+    ) = model._unpack_batch(batch)
+
+    B = len(adata_idx)
+
+    if 'x_sparse' in batch:
+        x = batch['x_sparse'].float().to_dense()
+        x = x.reshape(
+            B,
+            model.n_neighbors + 1,
+            model.input_dim,
+        )
+
+        cell = x[:, 0]
+        neighbors = x[:, 1:]
+
+    cell = cell.to(device, dtype=torch.float32).log1p()
+    neighbors = neighbors.to(device, dtype=torch.float32).log1p()
+
+    extra = {}
+
+    for name in model.extra_group_names:
+        group = obs_feature_groups[name]
+
+        extra[name] = torch.cat(
+            [
+                group['cell'].unsqueeze(1),
+                group['neighbors'],
+            ],
+            dim=1,
+        ).to(device, dtype=torch.float32)
+
+    return adata_idx.cpu().numpy(), cell, neighbors, extra
+
+
+def _get_cluster_codes(adata, cluster_keys):
+    """Map observations to observed annotation combinations."""
+    if cluster_keys is None:
+        return None, None
+
+    if isinstance(cluster_keys, str):
+        cluster_keys = [cluster_keys]
     else:
-        return logit_attr, cell_attr, niche_attr, {}
+        cluster_keys = list(cluster_keys)
 
-def explain_logits(model, datamodule, n_perms=20, n_steps=50, internal_chunk_size=3200, device='cuda'):
-    model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))
-    
-    total_extra_group_input_dims = 0
-    
-    if model.extra_group_latent_dims:
-        extra_groups_explainers = {}
-        for group_name in model.extra_group_names:
-            total_extra_group_input_dims += model.extra_group_input_dims[group_name]
-            
-    # 1. Configuration
-    latent_dimension_size = model.latent_dim
-    
-    # if reference_indices == None:
-    #     reference_indices = torch.arange(datamodule.adata.shape[0])
-    
-    num_total_samples = datamodule.adata.shape[0]
-    
-    datamodule.setup("fit")
-    
-    # Container to hold final metrics
-    logit_attr = torch.zeros((num_total_samples, (model.n_neighbors + 1) * (model.input_dim + total_extra_group_input_dims)), dtype=torch.float32, device=device)
+    if not cluster_keys:
+        raise ValueError('cluster_keys cannot be empty')
 
-    for perm in range(n_perms):
-        
-        dataloader = datamodule.train_dataloader()
-        
-        for idx, batch in enumerate(dataloader):
-            adata_idx, cell, neighbors, panel, slide_id, obs_feature_groups = model._unpack_batch(batch)
-        
-            B = len(adata_idx)
-            
-            cell_inputs = cell.to(device=device).log1p()
-            niche_inputs = neighbors.to(device=device).log1p().reshape(B,-1)
-            slide_id = slide_id.to(device=device)
-        
-            all_inputs = [cell_inputs, niche_inputs]
-        
-            if model.extra_group_latent_dims:
-                extra_group_inputs = {}
-                for group_name in model.extra_group_names:
-                    extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
-                    all_inputs.append(extra_group_inputs[group_name])
-        
-            all_inputs = torch.cat(all_inputs, dim=1)
-        
-            all_inputs_perm = [cell_inputs[random_derangement_stratified(slide_id)], niche_inputs[random_derangement_stratified(slide_id)]]
-    
-            if model.extra_group_latent_dims:
-                extra_group_inputs = {}
-                for group_name in model.extra_group_names:
-                    extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
-                    all_inputs_perm.append(extra_group_inputs[group_name][random_derangement_stratified(slide_id)])
-        
-            all_inputs_perm = torch.cat(all_inputs_perm, dim=1)
-    
-            # Compute IG for just this mini-batch
-            batch_attributions = model_explainer.attribute(
-                inputs=all_inputs,
-                baselines=all_inputs_perm,
-                target=None,
-                n_steps=n_steps,
-                internal_batch_size=internal_chunk_size # Must be >= external_batch_size
-            )
-    
-            logit_attr[adata_idx.to(device=device)] += batch_attributions / n_perms
+    frame = adata.obs[cluster_keys]
+    valid = frame.notna().all(axis=1).to_numpy()
 
-    return logit_attr.cpu().numpy()
+    if len(cluster_keys) == 1:
+        labels = frame.loc[valid, cluster_keys[0]]
+    else:
+        labels = pd.MultiIndex.from_frame(frame.loc[valid])
+
+    valid_codes, unique_labels = pd.factorize(
+        labels,
+        sort=False,
+    )
+
+    codes = np.full(adata.n_obs, -1, dtype=np.int64)
+    codes[valid] = valid_codes
+
+    if not len(unique_labels):
+        raise ValueError('No valid cluster annotations found')
+
+    return codes, unique_labels.tolist()
+
+    
+def _reduce_attributions(attr, *, sum_neighbors=False):
+    """Return signed and absolute attribution arrays."""
+    signed = attr.detach().float()
+    absolute = signed.abs()
+
+    if sum_neighbors:
+        signed = signed.sum(dim=1)
+        absolute = absolute.sum(dim=1)
+
+    return torch.stack([signed, absolute], dim=1)
 
 
-def explain_logits_block_permute(model, datamodule, n_perms=20, n_steps=50, internal_chunk_size=3200, device='cuda'):
-    model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))
-    
-    total_extra_group_input_dims = 0
+@contextmanager
+def _interpretation_context(model, datamodule, device=None):
+    """Prepare a fitted model for gradient-based interpretation."""
+    if device is None:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
-    block_bounds = [0, model.input_dim, (model.n_neighbors+1) * model.input_dim]
-    
-    if model.extra_group_latent_dims:
-        extra_groups_explainers = {}
-        for group_name in model.extra_group_names:
-            total_extra_group_input_dims += model.extra_group_input_dims[group_name]
-            block_bounds.append(block_bounds[-1] + (model.n_neighbors+1) * model.extra_group_input_dims[group_name])
-            
-    # 1. Configuration
-    latent_dimension_size = model.latent_dim
-    
-    # if reference_indices == None:
-    #     reference_indices = torch.arange(datamodule.adata.shape[0])
-    
-    num_total_samples = datamodule.adata.shape[0]
-    
-    datamodule.setup("fit")
-    
-    # Container to hold final metrics
-    logit_attr = torch.zeros((num_total_samples, (model.n_neighbors + 1) * (model.input_dim + total_extra_group_input_dims)), dtype=torch.float32, device=device)
+    device = torch.device(device)
 
-    for perm in range(n_perms):
+    original_device = next(model.parameters()).device
+    was_training = model.training
 
-        print(f"Permutation {perm}")
-        
-        dataloader = datamodule.train_dataloader()
-        
-        for idx, batch in enumerate(dataloader):
-            adata_idx, cell, neighbors, panel, slide_id, obs_feature_groups = model._unpack_batch(batch)
-        
-            B = len(adata_idx)
-            
-            cell_inputs = cell.to(device=device).log1p()
-            niche_inputs = neighbors.to(device=device).log1p().reshape(B,-1)
-            slide_id = slide_id.to(device=device)
-        
-            all_inputs = [cell_inputs, niche_inputs]
-        
-            if model.extra_group_latent_dims:
-                extra_group_inputs = {}
-                for group_name in model.extra_group_names:
-                    extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
-                    all_inputs.append(extra_group_inputs[group_name])
-        
-            all_inputs = torch.cat(all_inputs, dim=1)
-
-            perm_inds = random_derangement_stratified(slide_id)
-        
-            all_inputs_perm = [cell_inputs[perm_inds], niche_inputs[perm_inds]]
-    
-            if model.extra_group_latent_dims:
-                extra_group_inputs = {}
-                for group_name in model.extra_group_names:
-                    extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
-                    all_inputs_perm.append(extra_group_inputs[group_name][perm_inds])
-        
-            # all_inputs_perm = torch.cat(all_inputs_perm, dim=1)
-
-            for bidx in range(len(block_bounds)-1):
-                all_inputs_block_perm = all_inputs.clone()
-                all_inputs_block_perm[:,block_bounds[bidx]:block_bounds[bidx+1]] = all_inputs_perm[bidx]
-                # Compute IG for just this mini-batch
-                batch_attributions = model_explainer.attribute(
-                    inputs=all_inputs,
-                    baselines=all_inputs_block_perm,
-                    target=None,
-                    n_steps=n_steps,
-                    internal_batch_size=internal_chunk_size # Must be >= external_batch_size
-                )
-        
-                logit_attr[adata_idx.to(device=device),block_bounds[bidx]:block_bounds[bidx+1]] += batch_attributions[:,block_bounds[bidx]:block_bounds[bidx+1]] / n_perms
-
-    return logit_attr.cpu().numpy()
-
-def explain_logits_baseline(model, datamodule, baseline=0, n_steps=50, internal_chunk_size=3200, device='cuda'):
-    model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))
-    
-    total_extra_group_input_dims = 0
-    
-    if model.extra_group_latent_dims:
-        extra_groups_explainers = {}
-        for group_name in model.extra_group_names:
-            total_extra_group_input_dims += model.extra_group_input_dims[group_name]
-            
-    # 1. Configuration
-    latent_dimension_size = model.latent_dim
-    
-    # if reference_indices == None:
-    #     reference_indices = torch.arange(datamodule.adata.shape[0])
-    
-    num_total_samples = datamodule.adata.shape[0]
-    
-    datamodule.setup("fit")
-
-    if not isinstance(baseline, int):
-        baseline = torch.as_tensor(baseline, dtype=torch.float32, device=device)
-    
-    # Container to hold final metrics
-    logit_attr = torch.zeros((num_total_samples, (model.n_neighbors + 1) * (model.input_dim + total_extra_group_input_dims)), dtype=torch.float32, device=device)
-
-    dataloader = datamodule.train_dataloader()
-        
-    for idx, batch in enumerate(dataloader):
-        adata_idx, cell, neighbors, panel, slide_id, obs_feature_groups = model._unpack_batch(batch)
-    
-        B = len(adata_idx)
-        
-        cell_inputs = cell.to(device=device).log1p()
-        niche_inputs = neighbors.to(device=device).log1p().reshape(B,-1)
-        slide_id = slide_id.to(device=device)
-    
-        all_inputs = [cell_inputs, niche_inputs]
-    
-        if model.extra_group_latent_dims:
-            extra_group_inputs = {}
-            for group_name in model.extra_group_names:
-                extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
-                all_inputs.append(extra_group_inputs[group_name])
-    
-        all_inputs = torch.cat(all_inputs, dim=1)
-    
-        # all_inputs_perm = [cell_inputs[random_derangement_stratified(slide_id)], niche_inputs[random_derangement_stratified(slide_id)]]
-
-        # if model.extra_group_latent_dims:
-        #     extra_group_inputs = {}
-        #     for group_name in model.extra_group_names:
-        #         extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
-        #         all_inputs_perm.append(extra_group_inputs[group_name][random_derangement_stratified(slide_id)])
-    
-        # all_inputs_perm = torch.cat(all_inputs_perm, dim=1)
-
-        # Compute IG for just this mini-batch
-        batch_attributions = model_explainer.attribute(
-            inputs=all_inputs,
-            baselines=baseline,
-            target=None,
-            n_steps=n_steps,
-            internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+    if torch.is_inference_mode_enabled():
+        raise RuntimeError(
+            'Integrated Gradients cannot run inside inference_mode'
         )
 
-        logit_attr[adata_idx.to(device=device)] += batch_attributions
+    try:
+        model.to(device)
+        model.eval()
 
-    return logit_attr.cpu().numpy()
-
-def explain_gene_logits_baseline(model, datamodule, n_steps=50, internal_chunk_size=3200, device='cuda'):
-    model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))
-    
-    total_extra_group_input_dims = 0
-    
-    if model.extra_group_latent_dims:
-        extra_groups_explainers = {}
-        for group_name in model.extra_group_names:
-            total_extra_group_input_dims += model.extra_group_input_dims[group_name]
-            
-    # 1. Configuration
-    latent_dimension_size = model.latent_dim
-    
-    # if reference_indices == None:
-    #     reference_indices = torch.arange(datamodule.adata.shape[0])
-    
-    num_total_samples = datamodule.adata.shape[0]
-    
-    datamodule.setup("fit")
-
-    # if not isinstance(baseline, int):
-    #     baseline = torch.as_tensor(baseline, dtype=torch.float32, device=device)
-    
-    # Container to hold final metrics
-    logit_attr = torch.zeros((num_total_samples, (model.n_neighbors + 1) * (model.input_dim + total_extra_group_input_dims)), dtype=torch.float32, device=device)
-
-    dataloader = datamodule.train_dataloader()
-        
-    for idx, batch in enumerate(dataloader):
-        adata_idx, cell, neighbors, panel, slide_id, obs_feature_groups = model._unpack_batch(batch)
-    
-        B = len(adata_idx)
-        
-        cell_inputs = cell.to(device=device).log1p()
-        niche_inputs = neighbors.to(device=device).log1p().reshape(B,-1)
-        slide_id = slide_id.to(device=device)
-    
-        all_inputs = [cell_inputs, niche_inputs]
-    
-        if model.extra_group_latent_dims:
-            extra_group_inputs = {}
-            for group_name in model.extra_group_names:
-                extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
-                all_inputs.append(extra_group_inputs[group_name])
-    
-        all_inputs = torch.cat(all_inputs, dim=1)
-    
-        # all_inputs_perm = [cell_inputs[random_derangement_stratified(slide_id)], niche_inputs[random_derangement_stratified(slide_id)]]
-
-        # if model.extra_group_latent_dims:
-        #     extra_group_inputs = {}
-        #     for group_name in model.extra_group_names:
-        #         extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
-        #         all_inputs_perm.append(extra_group_inputs[group_name][random_derangement_stratified(slide_id)])
-    
-        # all_inputs_perm = torch.cat(all_inputs_perm, dim=1)
-
-        # Compute IG for just this mini-batch
-        batch_attributions = model_explainer.attribute(
-            inputs=all_inputs,
-            baselines=torch.cat([torch.zeros_like(all_inputs[:,:(model.n_neighbors + 1) * model.input_dim]), all_inputs[:,(model.n_neighbors + 1) * model.input_dim:]], dim=1),
-            target=None,
-            n_steps=n_steps,
-            internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+        datamodule.setup('predict')
+        datamodule.ds_predict.indices = np.arange(
+            datamodule.adata.n_obs
         )
 
-        logit_attr[adata_idx.to(device=device)] += batch_attributions
+        loader = datamodule.predict_dataloader()
 
-    return logit_attr.cpu().numpy()
+        with torch.enable_grad():
+            yield model, loader, device
 
-def explain_logits_block_baseline(
-    model,
-    datamodule,
-    n_steps=50,
-    internal_chunk_size=3200,
-    device="cuda",
-    cluster_keys=None,
+    finally:
+        model.to(original_device)
+        model.train(was_training)
+
+
+def _setup_aggregation(
+    adata,
+    cluster_keys,
+    aggregation,
+    *,
+    allow_none=True,
 ):
-    """
-    Compute Integrated Gradients logit attributions using block-specific
-    zero baselines.
+    """Resolve aggregation mode and construct observation group mappings."""
+
+    if aggregation == 'auto':
+        aggregation = (
+            'cluster' if cluster_keys is not None else 'global'
+        )
+
+    if aggregation not in ('global', 'cluster', 'none'):
+        raise ValueError(
+            f'Invalid aggregation mode: {aggregation!r}'
+        )
+
+    if aggregation == 'none' and not allow_none:
+        raise ValueError(
+            'Per-observation attributions are not supported '
+            'for this interpretation method due to memory requirements'
+        )
+
+    if aggregation == 'cluster' and cluster_keys is None:
+        raise ValueError(
+            'Cluster aggregation requires cluster_keys'
+        )
+
+    if aggregation != 'cluster' and cluster_keys is not None:
+        raise ValueError(
+            'cluster_keys requires cluster aggregation'
+        )
+
+    if adata.n_obs == 0:
+        raise ValueError('AnnData contains no observations')
+
+    if aggregation == 'global':
+        codes = np.zeros(adata.n_obs, dtype=np.int64)
+        labels = None
+        n_rows = 1
+
+    elif aggregation == 'cluster':
+        codes, labels = _get_cluster_codes(
+            adata, cluster_keys
+        )
+        n_rows = len(labels)
+
+    else:
+        codes = None
+        labels = None
+        n_rows = adata.n_obs
+
+    return aggregation, codes, labels, n_rows
+
+        
+def _accumulate(output, values, indices, cluster_codes=None):
+    """Store per-observation values or accumulate cluster sums."""
+    if cluster_codes is None:
+        # Per-observation attributions.
+        output[indices] = values.detach().cpu().numpy()
+
+    elif output.shape[0] == 1 and np.all(cluster_codes[indices] == 0):
+        # Global aggregation or a single valid cluster.
+        output[0] += (
+            values.detach().float().sum(dim=0).cpu().numpy()
+        )
+
+    else:
+        # Cluster-level aggregation.
+        codes = cluster_codes[indices]
+        valid = codes >= 0
+
+        values = values.detach().cpu().numpy()
+
+        np.add.at(
+            output,
+            codes[valid],
+            values[valid],
+        )
+
+
+def _finalize_aggregation(
+    outputs,
+    cluster_codes,
+    n_rows,
+    aggregation,
+):
+    """Convert accumulated attribution sums into means."""
+
+    if aggregation == 'none':
+        return outputs, None
+
+    counts = np.bincount(
+        cluster_codes[cluster_codes >= 0],
+        minlength=n_rows,
+    )
+
+    if np.any(counts == 0):
+        raise RuntimeError(
+            'One or more attribution groups contain no observations'
+        )
+
+    for name, values in outputs.items():
+
+        shape = (n_rows,) + (1,) * (values.ndim - 1)
+
+        values /= counts.reshape(shape)
+
+        if aggregation == 'global':
+            outputs[name] = values[0]
+
+    return outputs, counts
+    
+
+def _check_coverage(seen, indices):
+    """Ensure that each observation is processed only once."""
+    if (
+        np.unique(indices).size != len(indices)
+        or seen[indices].any()
+    ):
+        raise RuntimeError(
+            'Prediction dataloader returned duplicate observations'
+        )
+
+    seen[indices] = True
+
+
+def normalize_attributions(
+    attributions,
+    mean_expression,
+    *,
+    n_bins=20,
+    min_bin_size=50,
+    eps=1e-4,
+):
+    """Normalize signed attributions within expression-matched gene bins.
+
+    Genes are stratified by mean expression using quantile bins.
+    Attributions are divided by the root mean square of signed
+    attributions pooled across genes and factors within each bin.
 
     Parameters
     ----------
-    model
-        Trained CIRCAModel.
-    datamodule
-        Data module containing `adata` and a training dataloader.
-    n_steps
-        Number of Integrated Gradients approximation steps.
-    internal_chunk_size
-        Captum internal batch size. Must be at least the external batch size.
-    device
-        Torch device.
-    cluster_keys
-        Optional column or list of columns from `datamodule.adata.obs`.
-
-        If provided, attributions are averaged within each cluster. Multiple
-        keys define joint clusters based on observed combinations.
+    attributions : np.ndarray
+        Signed attributions with shape (..., n_genes).
+        All dimensions preceding the gene axis are pooled when
+        calculating the normalization coefficient.
+    mean_expression : np.ndarray
+        Mean log1p expression of each gene, in the same order as
+        the last axis of attributions.
+    n_bins : int, default=20
+        Number of expression quantile bins.
+    min_bin_size : int, default=50
+        Minimum desired number of genes in the normalization
+        cohort. Adjacent expression bins are incorporated when
+        necessary.
+    eps : float, default=1e-4
+        Stabilizing constant added to the normalization coefficient.
 
     Returns
     -------
-    Without cluster_keys
-        logit_attr : np.ndarray
-            Per-observation attributions with shape
-            [n_observations, total_input_dimensions].
-
-    With cluster_keys
-        logit_attr : np.ndarray
-            Mean cluster-level attributions with shape
-            [n_clusters, total_input_dimensions].
-
-        cluster_labels : list
-            Labels corresponding to the first axis of `logit_attr`. When
-            multiple cluster keys are used, labels are tuples.
+    normalized : np.ndarray
+        Expression-normalized signed attributions, with the same
+        shape as the input.
+    scales : np.ndarray
+        Gene-specific normalization coefficients of shape
+        (n_genes,).
     """
-    device = torch.device(device)
+    attr = np.asarray(attributions)
+    mean_expr = np.asarray(mean_expression, dtype=np.float64)
 
-    model_explainer = IntegratedGradients(
-        CIRCA_Wrapper(model).to(device)
+    if attr.ndim < 1 or attr.shape[-1] != len(mean_expr):
+        raise ValueError(
+            'The last attribution axis must match mean_expression'
+        )
+
+    if mean_expr.ndim != 1:
+        raise ValueError('mean_expression must be one-dimensional')
+
+    if attr.size == 0:
+        raise ValueError('Attributions cannot be empty')
+
+    if not np.isfinite(mean_expr).all():
+        raise ValueError('mean_expression contains nonfinite values')
+
+    if not np.isfinite(attr).all():
+        raise ValueError('Attributions contain nonfinite values')
+
+    if n_bins < 1 or min_bin_size < 1 or eps <= 0:
+        raise ValueError('Invalid normalization parameters')
+
+    # Stratify genes into expression quantiles.
+    bins = np.asarray(
+        pd.qcut(
+            mean_expr,
+            q=n_bins,
+            labels=False,
+            duplicates='drop',
+        )
     )
 
-    # ---------------------------------------------------------------
-    # Define input blocks
-    # ---------------------------------------------------------------
-    total_extra_group_input_dims = 0
+    # All genes may have identical mean expression.
+    if np.isnan(bins).all():
+        bins = np.zeros(len(mean_expr), dtype=np.int64)
+    else:
+        bins = bins.astype(np.int64)
 
-    block_bounds = [
-        0,
-        model.input_dim,
-        (model.n_neighbors + 1) * model.input_dim,
+    unique_bins = np.unique(bins)
+
+    bin_to_genes = [
+        np.flatnonzero(bins == b)
+        for b in unique_bins
     ]
 
-    if model.extra_group_latent_dims:
-        for group_name in model.extra_group_names:
-            group_input_dim = model.extra_group_input_dims[group_name]
-            total_extra_group_input_dims += group_input_dim
+    # Compute the pooled sum of squared attributions per gene.
+    squared = np.square(attr, dtype=np.float64)
+    gene_ss = squared.reshape(-1, len(mean_expr)).sum(axis=0)
 
-            block_bounds.append(
-                block_bounds[-1]
-                + (model.n_neighbors + 1) * group_input_dim
+    n_values_per_gene = attr.size // len(mean_expr)
+
+    scales = np.empty(len(mean_expr), dtype=np.float64)
+
+    for b, genes in enumerate(bin_to_genes):
+
+        left = right = b
+        cohort_size = len(genes)
+
+        # Expand into adjacent expression bins if needed.
+        while cohort_size < min_bin_size:
+
+            if left == 0 and right == len(bin_to_genes) - 1:
+                break
+
+            if left > 0:
+                left -= 1
+                cohort_size += len(bin_to_genes[left])
+
+            if right < len(bin_to_genes) - 1:
+                right += 1
+                cohort_size += len(bin_to_genes[right])
+
+        cohort = np.concatenate(
+            bin_to_genes[left:right + 1]
+        )
+
+        rms = np.sqrt(
+            gene_ss[cohort].sum()
+            / (len(cohort) * n_values_per_gene)
+        )
+
+        scales[genes] = rms + eps
+
+    normalized = attr / scales
+
+    return normalized.astype(
+        np.result_type(attr.dtype, np.float32),
+        copy=False,
+    ), scales
+
+
+def get_mean_log_expression(
+    adata,
+    *,
+    x_layer=None,
+    chunk_size=4096,
+):
+    """Calculate mean log1p expression without densifying sparse data."""
+    X = adata.X if x_layer is None else adata.layers[x_layer]
+
+    if adata.n_obs == 0:
+        raise ValueError('AnnData contains no observations')
+
+    totals = np.zeros(adata.n_vars, dtype=np.float64)
+
+    for start in range(0, adata.n_obs, chunk_size):
+
+        stop = min(start + chunk_size, adata.n_obs)
+        x = X[start:stop]
+
+        if sparse.issparse(x):
+            x = x.astype(np.float64, copy=True)
+            x.sum_duplicates()
+            np.log1p(x.data, out=x.data)
+
+            totals += np.asarray(
+                x.sum(axis=0)
+            ).ravel()
+
+        else:
+            totals += np.log1p(
+                np.asarray(x, dtype=np.float64)
+            ).sum(axis=0)
+
+    return totals / adata.n_obs
+
+
+def normalize_logit_attributions(
+    results,
+    mean_expression,
+    *,
+    n_bins=20,
+    min_bin_size=50,
+    eps=1e-4,
+):
+    """Expression-normalize cell and niche logit attributions."""
+
+    if not results['aggregate_neighbors']:
+        raise ValueError(
+            'Expression normalization requires '
+            'aggregate_neighbors=True'
+        )
+
+    aggregation = results['aggregation']
+
+    normalized = {}
+    scales = {}
+
+    for group in ('cell', 'niche'):
+
+        values = results[group]
+
+        # Global: [2, G]
+        # Cluster: [C, 2, G]
+        # None: [N, 2, G]
+        signed = values[..., 0, :]
+
+        if aggregation == 'global':
+            mean_signed = signed
+
+        elif aggregation == 'cluster':
+            mean_signed = np.average(
+                signed,
+                axis=0,
+                weights=results['cluster_counts'],
             )
 
-    total_input_dims = (
-        model.n_neighbors + 1
-    ) * (
-        model.input_dim + total_extra_group_input_dims
+        else:
+            mean_signed = signed.mean(axis=0)
+
+        _, group_scales = normalize_attributions(
+            mean_signed,
+            mean_expression,
+            n_bins=n_bins,
+            min_bin_size=min_bin_size,
+            eps=eps,
+        )
+
+        normalized[group] = (
+            values / group_scales
+        ).astype(values.dtype, copy=False)
+
+        scales[group] = group_scales
+
+    return normalized, scales
+
+
+def normalize_factor_attributions(
+    results,
+    mean_expression,
+    *,
+    n_bins=20,
+    min_bin_size=50,
+    eps=1e-4,
+):
+    """Expression-normalize cell and niche factor attributions."""
+
+    if not results['aggregate_neighbors']:
+        raise ValueError(
+            'Expression normalization requires '
+            'aggregate_neighbors=True'
+        )
+
+    normalized = {}
+    scales = {}
+
+    for group in ('cell', 'niche'):
+
+        values = results[group]
+
+        if values is None:
+            normalized[group] = None
+            scales[group] = None
+            continue
+
+        # Global: [D, 2, G]
+        # Cluster: [C, D, 2, G]
+        signed = values[..., 0, :]
+
+        if results['aggregation'] == 'cluster':
+            signed = np.average(
+                signed,
+                axis=0,
+                weights=results['cluster_counts'],
+            )
+
+        _, group_scales = normalize_attributions(
+            signed,
+            mean_expression,
+            n_bins=n_bins,
+            min_bin_size=min_bin_size,
+            eps=eps,
+        )
+
+        normalized[group] = (
+            values / group_scales
+        ).astype(values.dtype, copy=False)
+
+        scales[group] = group_scales
+
+    return normalized, scales
+    
+
+def explain_logits(
+    model,
+    datamodule,
+    *,
+    n_steps=50,
+    internal_batch_size=128,
+    device=None,
+    cluster_keys=None,
+    aggregation='auto',
+    aggregate_neighbors=True,
+):
+    """Explain real-sample discrimination logits using block-wise IG.
+
+    Returns signed and absolute gene attributions for each input group.
+
+    Parameters
+    ----------
+    aggregation : {'auto', 'global', 'cluster', 'none'}
+        Aggregation across observations.
+
+        'auto': Use cluster aggregation if cluster_keys is provided,
+            otherwise use global aggregation.
+        'global': Average attributions across all observations.
+        'cluster': Average attributions within each cluster.
+        'none': Return per-observation attributions.
+    """
+
+    adata = datamodule.adata
+
+    aggregation, cluster_codes, cluster_labels, n_rows = _setup_aggregation(
+        adata,
+        cluster_keys,
+        aggregation,
+        allow_none=True,
     )
 
-    if block_bounds[-1] != total_input_dims:
-        raise RuntimeError(
-            "The calculated block boundaries do not match the total "
-            f"input size: {block_bounds[-1]} != {total_input_dims}."
+    seen = np.zeros(adata.n_obs, dtype=bool)
+
+    names = ['cell', 'niche'] + model.extra_group_names
+    outputs = {}
+
+    with _interpretation_context(model, datamodule, device) as (model, loader, device):
+
+        explainer = IntegratedGradients(
+            partial(_forward_logits, model)
         )
 
-    # ---------------------------------------------------------------
-    # Construct observation-to-cluster mappings
-    # ---------------------------------------------------------------
-    aggregate_by_cluster = cluster_keys is not None
+        for batch in loader:
 
-    if aggregate_by_cluster:
-        if isinstance(cluster_keys, str):
-            cluster_keys = [cluster_keys]
-        else:
-            cluster_keys = list(cluster_keys)
-
-        if not cluster_keys:
-            raise ValueError("cluster_keys cannot be an empty list.")
-
-        missing_keys = [
-            key
-            for key in cluster_keys
-            if key not in datamodule.adata.obs.columns
-        ]
-
-        if missing_keys:
-            raise KeyError(
-                f"Cluster keys not found in adata.obs: {missing_keys}"
+            idx, cell, neighbors, extra = _get_attribution_inputs(
+                model, batch, device
             )
 
-        cluster_frame = datamodule.adata.obs[cluster_keys]
-        valid_cluster_mask = (
-            cluster_frame.notna().all(axis=1).to_numpy()
-        )
+            _check_coverage(seen, idx)
 
-        if len(cluster_keys) == 1:
-            valid_labels = cluster_frame.loc[
-                valid_cluster_mask,
-                cluster_keys[0],
-            ]
-
-            valid_codes, unique_labels = pd.factorize(
-                valid_labels,
-                sort=False,
+            inputs = (
+                cell,
+                neighbors,
+                *[extra[name] for name in model.extra_group_names],
             )
 
-            cluster_labels = unique_labels.tolist()
+            # Explain one input group at a time.
+            for block_idx, name in enumerate(names):
 
-        else:
-            valid_labels = pd.MultiIndex.from_frame(
-                cluster_frame.loc[valid_cluster_mask]
-            )
-
-            valid_codes, unique_labels = pd.factorize(
-                valid_labels,
-                sort=False,
-            )
-
-            cluster_labels = unique_labels.tolist()
-
-        # Observations missing any requested annotation receive code -1
-        # and are excluded from cluster-level aggregation.
-        observation_cluster_codes = np.full(
-            datamodule.adata.n_obs,
-            -1,
-            dtype=np.int64,
-        )
-
-        observation_cluster_codes[valid_cluster_mask] = valid_codes
-
-        observation_cluster_codes = torch.as_tensor(
-            observation_cluster_codes,
-            dtype=torch.long,
-        )
-
-        n_clusters = len(cluster_labels)
-
-        logit_attr = torch.zeros(
-            (n_clusters, total_input_dims),
-            dtype=torch.float32,
-            device=device,
-        )
-
-        cluster_counts = torch.zeros(
-            n_clusters,
-            dtype=torch.long,
-            device=device,
-        )
-
-    else:
-        num_total_samples = datamodule.adata.n_obs
-
-        logit_attr = torch.zeros(
-            (num_total_samples, total_input_dims),
-            dtype=torch.float32,
-            device=device,
-        )
-
-    # ---------------------------------------------------------------
-    # Attribution loop
-    # ---------------------------------------------------------------
-    datamodule.setup("fit")
-    dataloader = datamodule.train_dataloader()
-
-    for batch in dataloader:
-        (
-            adata_idx,
-            cell,
-            neighbors,
-            panel,
-            slide_id,
-            obs_feature_groups,
-        ) = model._unpack_batch(batch)
-
-        B = len(adata_idx)
-
-        # Keep a CPU copy for indexing precomputed observation labels.
-        batch_adata_idx_cpu = torch.as_tensor(
-            adata_idx,
-            dtype=torch.long,
-            device="cpu",
-        )
-
-        batch_adata_idx_device = batch_adata_idx_cpu.to(device)
-
-        cell_inputs = cell.to(
-            device=device,
-            dtype=torch.float32,
-        ).log1p()
-
-        niche_inputs = neighbors.to(
-            device=device,
-            dtype=torch.float32,
-        ).log1p().reshape(B, -1)
-
-        all_inputs = [
-            cell_inputs,
-            niche_inputs,
-        ]
-
-        if model.extra_group_latent_dims:
-            for group_name in model.extra_group_names:
-                group_cell = obs_feature_groups[group_name][
-                    "cell"
-                ]
-
-                group_neighbors = obs_feature_groups[group_name][
-                    "neighbors"
-                ].reshape(B, -1)
-
-                group_inputs = torch.cat(
-                    [group_cell, group_neighbors],
-                    dim=1,
-                ).to(
-                    device=device,
-                    dtype=torch.float32,
+                baselines = tuple(
+                    torch.zeros_like(x) if j == block_idx else x
+                    for j, x in enumerate(inputs)
                 )
 
-                all_inputs.append(group_inputs)
-
-        all_inputs = torch.cat(all_inputs, dim=1)
-
-        if all_inputs.shape[1] != total_input_dims:
-            raise RuntimeError(
-                "Concatenated input dimensions do not match the "
-                f"expected size: {all_inputs.shape[1]} != "
-                f"{total_input_dims}."
-            )
-
-        if aggregate_by_cluster:
-            batch_cluster_codes = observation_cluster_codes[
-                batch_adata_idx_cpu
-            ].to(device)
-
-            valid_cluster_mask_batch = batch_cluster_codes >= 0
-            valid_cluster_codes = batch_cluster_codes[
-                valid_cluster_mask_batch
-            ]
-
-            # Count each observation once, not once per input block.
-            if valid_cluster_codes.numel() > 0:
-                cluster_counts += torch.bincount(
-                    valid_cluster_codes,
-                    minlength=n_clusters,
+                attributions = explainer.attribute(
+                    inputs=inputs,
+                    baselines=baselines,
+                    target=None,
+                    n_steps=n_steps,
+                    internal_batch_size=max(
+                        internal_batch_size, len(idx)
+                    ),
                 )
 
-        # -----------------------------------------------------------
-        # Explain each input block relative to a block-zero baseline
-        # -----------------------------------------------------------
-        for block_idx in range(len(block_bounds) - 1):
-            block_start = block_bounds[block_idx]
-            block_end = block_bounds[block_idx + 1]
+                attr = attributions[block_idx]
 
-            all_inputs_block_baseline = all_inputs.clone()
-            all_inputs_block_baseline[
-                :, block_start:block_end
-            ] = 0
+                values = _reduce_attributions(
+                    attr,
+                    sum_neighbors=(
+                        name == 'niche'
+                        and aggregate_neighbors
+                    ),
+                )
 
-            batch_attributions = model_explainer.attribute(
-                inputs=all_inputs,
-                baselines=all_inputs_block_baseline,
-                target=None,
-                n_steps=n_steps,
-                internal_batch_size=internal_chunk_size,
-            )
-
-            block_attributions = batch_attributions[
-                :, block_start:block_end
-            ]
-
-            if aggregate_by_cluster:
-                if valid_cluster_codes.numel() > 0:
-                    logit_attr[
-                        :, block_start:block_end
-                    ].index_add_(
-                        0,
-                        valid_cluster_codes,
-                        block_attributions[
-                            valid_cluster_mask_batch
-                        ],
+                if name not in outputs:
+                    outputs[name] = np.zeros(
+                        (n_rows, *values.shape[1:]),
+                        dtype=np.float32,
                     )
 
-            else:
-                logit_attr[
-                    batch_adata_idx_device,
-                    block_start:block_end,
-                ] += block_attributions
+                _accumulate(
+                    outputs[name],
+                    values,
+                    idx,
+                    cluster_codes,
+                )
 
-    # ---------------------------------------------------------------
-    # Convert cluster sums into cluster means
-    # ---------------------------------------------------------------
-    if aggregate_by_cluster:
-        empty_cluster_indices = torch.where(
-            cluster_counts == 0
-        )[0]
+    if not seen.all():
+        raise RuntimeError(
+            'Attribution did not cover every AnnData observation'
+        )
 
-        if empty_cluster_indices.numel() > 0:
-            empty_labels = [
-                cluster_labels[i]
-                for i in empty_cluster_indices.cpu().tolist()
-            ]
+    outputs, counts = _finalize_aggregation(
+        outputs,
+        cluster_codes,
+        n_rows,
+        aggregation,
+    )
 
-            raise RuntimeError(
-                "Some clusters had no observations in the training "
-                f"dataloader: {empty_labels}. This can occur if the "
-                "dataloader uses a subset sampler or drop_last=True."
-            )
-
-        logit_attr = logit_attr / cluster_counts.to(
-            dtype=logit_attr.dtype
-        ).unsqueeze(1)
-
-    logit_attr = logit_attr.detach().cpu().numpy()
-
-    if aggregate_by_cluster:
-        return logit_attr, cluster_labels
-
-    return logit_attr
+    return {
+        'cell': outputs['cell'],
+        'niche': outputs['niche'],
+        'extra': {
+            name: outputs[name]
+            for name in model.extra_group_names
+        },
+        'aggregation': aggregation,
+        'cluster_labels': cluster_labels,
+        'cluster_counts': (
+            counts if aggregation == 'cluster' else None
+        ),
+        'n_obs': adata.n_obs,
+        'statistics': ['signed', 'absolute'],
+        'gene_names': adata.var_names.tolist(),
+        'aggregate_neighbors': aggregate_neighbors,
+    }
 
 def explain_factors(
     model,
     datamodule,
+    *,
     n_steps=50,
-    internal_chunk_size=3200,
-    device="cuda",
+    internal_batch_size=128,
+    device=None,
     cluster_keys=None,
+    aggregation='auto',
+    aggregate_neighbors=True,
+    factors=None,
 ):
-    """
-    Compute Integrated Gradients attributions for cell, niche, and extra-group
-    latent factors.
+    """Explain cell, niche, and additional modality latent factors.
+
+    Returns mean signed and absolute attributions for each factor.
 
     Parameters
     ----------
-    model
-        Trained model.
-    datamodule
-        Data module containing `adata` and a prediction dataloader.
-    n_steps
-        Number of Integrated Gradients approximation steps.
-    internal_chunk_size
-        Captum internal batch size.
-    device
-        Torch device.
-    cluster_keys
-        Optional observation column or list of columns in
-        `datamodule.adata.obs`.
+    aggregation : {'auto', 'global', 'cluster'}
+        Aggregation across observations.
 
-        If one key is given, attributions are averaged within each category.
-        If multiple keys are given, attributions are averaged within each
-        observed combination of categories.
+        'auto': Use cluster aggregation if cluster_keys is provided,
+            otherwise use global aggregation.
+        'global': Average attributions across all observations.
+        'cluster': Average attributions within each cluster.
 
-    Returns
-    -------
-    Without cluster_keys
-        cell_attr, niche_attr, extra_group_attr
-
-        This preserves the original behavior: signed and absolute
-        attributions are summed across all observations.
-
-    With cluster_keys
-        cell_attr, niche_attr, extra_group_attr, cluster_labels
-
-        Arrays have shapes:
-
-        cell_attr:
-            [n_clusters, latent_dim, 2, input_dim]
-
-        niche_attr:
-            [n_clusters, latent_dim, 2, n_neighbors * input_dim]
-
-        extra_group_attr[group_name]:
-            [
-                n_clusters,
-                extra_group_latent_dim,
-                2,
-                (n_neighbors + 1) * extra_group_input_dim,
-            ]
-
-        Axis 2 contains:
-            0: mean signed attribution
-            1: mean absolute attribution
-
-        `cluster_labels[i]` identifies cluster axis position `i`.
+        Per-observation factor attributions are not supported
+        due to their potentially extensive memory requirements.
     """
-    device = torch.device(device)
 
-    cell_explainer = IntegratedGradients(
-        Cell_Embedding_Wrapper(model).to(device)
+    adata = datamodule.adata
+
+    aggregation, cluster_codes, cluster_labels, n_rows = _setup_aggregation(
+        adata,
+        cluster_keys,
+        aggregation,
+        allow_none=False,
     )
-    niche_explainer = IntegratedGradients(
-        Niche_Embedding_Wrapper(model).to(device)
-    )
 
-    # ---------------------------------------------------------------
-    # Construct observation-to-cluster mappings
-    # ---------------------------------------------------------------
-    aggregate_by_cluster = cluster_keys is not None
+    seen = np.zeros(adata.n_obs, dtype=bool)
 
-    if aggregate_by_cluster:
-        if isinstance(cluster_keys, str):
-            cluster_keys = [cluster_keys]
-        else:
-            cluster_keys = list(cluster_keys)
+    group_dims = {
+        'cell': model.latent_dim,
+        'niche': model.latent_dim,
+        **model.extra_group_latent_dims,
+    }
 
-        missing_keys = [
-            key for key in cluster_keys
-            if key not in datamodule.adata.obs.columns
-        ]
-        if missing_keys:
-            raise KeyError(
-                f"Cluster keys not found in adata.obs: {missing_keys}"
+    # Determine which factors to explain.
+    factors = {} if factors is None else factors
+
+    if set(factors) - set(group_dims):
+        raise ValueError('Unknown factor group specified')
+
+    selected_factors = {
+        name: list(factors.get(name, range(dim)))
+        for name, dim in group_dims.items()
+    }
+
+    for name, indices in selected_factors.items():
+
+        if len(set(indices)) != len(indices):
+            raise ValueError(f'Duplicate factors for {name}')
+
+        if any(
+            i < 0 or i >= group_dims[name]
+            for i in indices
+        ):
+            raise ValueError(f'Invalid factor index for {name}')
+
+    outputs = {}
+
+    with _interpretation_context(model, datamodule, device) as (model, loader, device):
+
+        explainers = {
+            'cell': IntegratedGradients(
+                partial(_forward_cell, model)
+            ),
+            'niche': IntegratedGradients(
+                partial(_forward_niche, model)
+            ),
+        }
+
+        baselines = {
+            'cell': 0,
+            'niche': 0,
+        }
+
+        # Configure extra modality explainers and baselines.
+        for name in model.extra_group_names:
+
+            if not selected_factors[name]:
+                continue
+
+            explainers[name] = IntegratedGradients(
+                partial(
+                    _forward_extra,
+                    model,
+                    group_name=name,
+                )
             )
 
-        cluster_frame = datamodule.adata.obs[cluster_keys]
-        valid_cluster_mask = cluster_frame.notna().all(axis=1).to_numpy()
-
-        # Factorize only rows having complete cluster annotations.
-        if len(cluster_keys) == 1:
-            valid_labels = cluster_frame.loc[
-                valid_cluster_mask, cluster_keys[0]
-            ]
-            valid_codes, unique_labels = pd.factorize(
-                valid_labels,
-                sort=False,
-            )
-            cluster_labels = unique_labels.tolist()
-        else:
-            valid_labels = pd.MultiIndex.from_frame(
-                cluster_frame.loc[valid_cluster_mask]
-            )
-            valid_codes, unique_labels = pd.factorize(
-                valid_labels,
-                sort=False,
-            )
-            cluster_labels = unique_labels.tolist()
-
-        # -1 indicates observations excluded because at least one cluster
-        # annotation was missing.
-        observation_cluster_codes = np.full(
-            datamodule.adata.n_obs,
-            -1,
-            dtype=np.int64,
-        )
-        observation_cluster_codes[valid_cluster_mask] = valid_codes
-
-        observation_cluster_codes = torch.as_tensor(
-            observation_cluster_codes,
-            dtype=torch.long,
-        )
-
-        n_clusters = len(cluster_labels)
-        cluster_counts = torch.zeros(
-            n_clusters,
-            dtype=torch.long,
-            device=device,
-        )
-
-        leading_shape = (n_clusters,)
-    else:
-        cluster_labels = None
-        leading_shape = ()
-
-    # ---------------------------------------------------------------
-    # Extra-group explainers and baselines
-    # ---------------------------------------------------------------
-    extra_groups_explainers = {}
-    extra_groups_baselines = {}
-
-    if model.extra_group_latent_dims:
-        for group_name in model.extra_group_names:
             feature_names = list(
-                datamodule.obs_feature_groups[group_name]
+                datamodule.obs_feature_groups[name]
             )
 
             minimum_values = torch.as_tensor(
-                datamodule.adata.obs[feature_names]
-                .to_numpy()
-                .min(axis=0),
-                dtype=torch.float32,
-                device=device,
-            ).reshape(1, -1)
-
-            extra_groups_baselines[group_name] = minimum_values.repeat(
-                1,
-                model.n_neighbors + 1,
-            )
-
-            extra_groups_explainers[group_name] = IntegratedGradients(
-                ExtraGroup_Embedding_Wrapper(
-                    model,
-                    group_name,
-                ).to(device)
-            )
-
-    # ---------------------------------------------------------------
-    # Allocate attribution accumulators
-    # ---------------------------------------------------------------
-    cell_attr = torch.zeros(
-        leading_shape + (
-            model.latent_dim,
-            2,
-            model.input_dim,
-        ),
-        dtype=torch.float32,
-        device=device,
-    )
-
-    niche_attr = torch.zeros(
-        leading_shape + (
-            model.latent_dim,
-            2,
-            model.n_neighbors * model.input_dim,
-        ),
-        dtype=torch.float32,
-        device=device,
-    )
-
-    extra_group_attr = {}
-
-    if model.extra_group_latent_dims:
-        for group_name in model.extra_group_names:
-            extra_group_attr[group_name] = torch.zeros(
-                leading_shape + (
-                    model.extra_group_latent_dims[group_name],
-                    2,
-                    (model.n_neighbors + 1)
-                    * model.extra_group_input_dims[group_name],
-                ),
+                adata.obs[feature_names].to_numpy().min(axis=0),
                 dtype=torch.float32,
                 device=device,
             )
 
-    # ---------------------------------------------------------------
-    # Helper for grouped accumulation
-    # ---------------------------------------------------------------
-    def accumulate_cluster_attributions(
-        output,
-        factor_idx,
-        batch_attributions,
-        batch_cluster_codes,
-    ):
-        """
-        Accumulate [B, F] attributions into [C, D, 2, F].
-        """
-        valid = batch_cluster_codes >= 0
-
-        if not valid.any():
-            return
-
-        valid_codes = batch_cluster_codes[valid]
-        valid_attr = batch_attributions[valid]
-
-        output[:, factor_idx, 0].index_add_(
-            0,
-            valid_codes,
-            valid_attr,
-        )
-        output[:, factor_idx, 1].index_add_(
-            0,
-            valid_codes,
-            valid_attr.abs(),
-        )
-
-    # ---------------------------------------------------------------
-    # Attribution loop
-    # ---------------------------------------------------------------
-    datamodule.setup("predict")
-    dataloader = datamodule.predict_dataloader()
-
-    for batch in dataloader:
-        (
-            adata_idx,
-            cell,
-            neighbors,
-            panel,
-            slide_id,
-            obs_feature_groups,
-        ) = model._unpack_batch(batch)
-
-        B = len(adata_idx)
-
-        cell_inputs = cell.to(
-            device=device,
-            dtype=torch.float32,
-        ).log1p()
-
-        niche_inputs = neighbors.to(
-            device=device,
-            dtype=torch.float32,
-        ).log1p().reshape(B, -1)
-
-        if aggregate_by_cluster:
-            # adata_idx indexes the original adata observation axis.
-            batch_adata_idx = torch.as_tensor(
-                adata_idx,
-                dtype=torch.long,
-                device="cpu",
+            baselines[name] = minimum_values.reshape(
+                1, 1, -1
+            ).expand(
+                1, model.n_neighbors + 1, -1
             )
 
-            batch_cluster_codes = observation_cluster_codes[
-                batch_adata_idx
-            ].to(device)
+        for batch in loader:
 
-            valid_codes = batch_cluster_codes[
-                batch_cluster_codes >= 0
-            ]
+            idx, cell, neighbors, extra = _get_attribution_inputs(
+                model, batch, device
+            )
 
-            if valid_codes.numel() > 0:
-                cluster_counts += torch.bincount(
-                    valid_codes,
-                    minlength=n_clusters,
-                )
+            _check_coverage(seen, idx)
 
-        extra_group_inputs = {}
+            inputs = {
+                'cell': cell,
+                'niche': neighbors,
+                **extra,
+            }
 
-        if model.extra_group_latent_dims:
-            for group_name in model.extra_group_names:
-                extra_group_inputs[group_name] = torch.cat(
-                    [
-                        obs_feature_groups[group_name]["cell"],
-                        obs_feature_groups[group_name]["neighbors"].reshape(
-                            B,
-                            -1,
+            for name, x in inputs.items():
+
+                factor_indices = selected_factors[name]
+
+                if not factor_indices:
+                    continue
+
+                for out_idx, factor_idx in enumerate(factor_indices):
+
+                    attr = explainers[name].attribute(
+                        inputs=x,
+                        baselines=baselines[name],
+                        target=factor_idx,
+                        n_steps=n_steps,
+                        internal_batch_size=max(
+                            internal_batch_size, len(idx)
                         ),
-                    ],
-                    dim=1,
-                ).to(
-                    device=device,
-                    dtype=torch.float32,
-                )
-
-        for dim_idx in range(model.latent_dim):
-            batch_cell_attributions = cell_explainer.attribute(
-                inputs=cell_inputs,
-                baselines=0,
-                target=None,
-                additional_forward_args=dim_idx,
-                n_steps=n_steps,
-                internal_batch_size=internal_chunk_size,
-            )
-
-            batch_niche_attributions = niche_explainer.attribute(
-                inputs=niche_inputs,
-                baselines=0,
-                target=None,
-                additional_forward_args=dim_idx,
-                n_steps=n_steps,
-                internal_batch_size=internal_chunk_size,
-            )
-
-            if aggregate_by_cluster:
-                accumulate_cluster_attributions(
-                    cell_attr,
-                    dim_idx,
-                    batch_cell_attributions,
-                    batch_cluster_codes,
-                )
-                accumulate_cluster_attributions(
-                    niche_attr,
-                    dim_idx,
-                    batch_niche_attributions,
-                    batch_cluster_codes,
-                )
-            else:
-                cell_attr[dim_idx, 0] += (
-                    batch_cell_attributions.sum(dim=0)
-                )
-                cell_attr[dim_idx, 1] += (
-                    batch_cell_attributions.abs().sum(dim=0)
-                )
-
-                niche_attr[dim_idx, 0] += (
-                    batch_niche_attributions.sum(dim=0)
-                )
-                niche_attr[dim_idx, 1] += (
-                    batch_niche_attributions.abs().sum(dim=0)
-                )
-
-            if model.extra_group_latent_dims:
-                for group_name in model.extra_group_names:
-                    if (
-                        dim_idx
-                        >= model.extra_group_latent_dims[group_name]
-                    ):
-                        continue
-
-                    batch_extra_attributions = (
-                        extra_groups_explainers[group_name].attribute(
-                            inputs=extra_group_inputs[group_name],
-                            baselines=extra_groups_baselines[group_name],
-                            target=None,
-                            additional_forward_args=dim_idx,
-                            n_steps=n_steps,
-                            internal_batch_size=internal_chunk_size,
-                        )
                     )
 
-                    if aggregate_by_cluster:
-                        accumulate_cluster_attributions(
-                            extra_group_attr[group_name],
-                            dim_idx,
-                            batch_extra_attributions,
-                            batch_cluster_codes,
+                    values = _reduce_attributions(
+                        attr,
+                        sum_neighbors=(
+                            name == 'niche'
+                            and aggregate_neighbors
+                        ),
+                    )
+
+                    if name not in outputs:
+                        outputs[name] = np.zeros(
+                            (
+                                n_rows,
+                                len(factor_indices),
+                                *values.shape[1:],
+                            ),
+                            dtype=np.float32,
                         )
-                    else:
-                        extra_group_attr[group_name][
-                            dim_idx, 0
-                        ] += batch_extra_attributions.sum(dim=0)
 
-                        extra_group_attr[group_name][
-                            dim_idx, 1
-                        ] += batch_extra_attributions.abs().sum(dim=0)
+                    _accumulate(
+                        outputs[name][:, out_idx],
+                        values,
+                        idx,
+                        cluster_codes,
+                    )
 
-    # ---------------------------------------------------------------
-    # Convert cluster sums to means
-    # ---------------------------------------------------------------
-    if aggregate_by_cluster:
-        if torch.any(cluster_counts == 0):
-            empty_indices = (
-                torch.where(cluster_counts == 0)[0].cpu().tolist()
-            )
-            empty_labels = [
-                cluster_labels[i] for i in empty_indices
-            ]
-            raise RuntimeError(
-                "Some clusters had no observations in the prediction "
-                f"dataloader: {empty_labels}"
-            )
-
-        denominator = cluster_counts.to(
-            dtype=torch.float32
-        ).reshape(n_clusters, 1, 1, 1)
-
-        cell_attr = cell_attr / denominator
-        niche_attr = niche_attr / denominator
-
-        for group_name in extra_group_attr:
-            extra_group_attr[group_name] = (
-                extra_group_attr[group_name] / denominator
-            )
-
-    # ---------------------------------------------------------------
-    # Move final outputs to CPU
-    # ---------------------------------------------------------------
-    cell_attr = cell_attr.detach().cpu().numpy()
-    niche_attr = niche_attr.detach().cpu().numpy()
-
-    extra_group_attr = {
-        group_name: values.detach().cpu().numpy()
-        for group_name, values in extra_group_attr.items()
-    }
-
-    if aggregate_by_cluster:
-        return (
-            cell_attr,
-            niche_attr,
-            extra_group_attr,
-            cluster_labels,
+    if not seen.all():
+        raise RuntimeError(
+            'Attribution did not cover every AnnData observation'
         )
 
-    return cell_attr, niche_attr, extra_group_attr
+    outputs, counts = _finalize_aggregation(
+        outputs,
+        cluster_codes,
+        n_rows,
+        aggregation,
+    )
+
+    return {
+        'cell': outputs.get('cell'),
+        'niche': outputs.get('niche'),
+        'extra': {
+            name: outputs[name]
+            for name in model.extra_group_names
+            if name in outputs
+        },
+        'aggregation': aggregation,
+        'cluster_labels': cluster_labels,
+        'cluster_counts': (
+            counts if aggregation == 'cluster' else None
+        ),
+        'n_obs': adata.n_obs,
+        'factor_indices': selected_factors,
+        'statistics': ['signed', 'absolute'],
+        'gene_names': adata.var_names.tolist(),
+        'aggregate_neighbors': aggregate_neighbors,
+    }
+    
+    
+# def compute_integrated_gradients(model, datamodule, baseline=0, n_neighbors_contact=5, n_steps=50, internal_chunk_size=6400, device='cuda', reference_indices=None):
+#     model = model.to(device)
+#     model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))
+#     cell_explainer = IntegratedGradients(Cell_Embedding_Wrapper(model).to(device))
+#     niche_explainer = IntegratedGradients(Niche_Embedding_Wrapper(model).to(device))
+
+#     total_extra_group_input_dims = 0
+    
+#     if model.extra_group_latent_dims:
+#         extra_groups_explainers = {}
+#         for group_name in model.extra_group_names:
+#             total_extra_group_input_dims += model.extra_group_input_dims[group_name]
+#             extra_groups_explainers[group_name] = IntegratedGradients(ExtraGroup_Embedding_Wrapper(model, group_name))
+
+#     # 1. Configuration
+#     latent_dimension_size = model.latent_dim
+
+#     if reference_indices == None:
+#         reference_indices = torch.arange(datamodule.adata.shape[0])
+
+#     num_total_samples = len(reference_indices)
+
+#     datamodule.setup("predict")
+#     dataloader = datamodule.predict_dataloader()
+
+#     # Container to hold final metrics
+#     logit_attr = sparse.lil_array((num_total_samples, (model.n_neighbors + 1) * (model.input_dim + total_extra_group_input_dims)), dtype=np.float32)
+#     cell_attr = [ sparse.lil_array((num_total_samples, model.input_dim), dtype=np.float32) for _ in range(model.latent_dim) ]
+#     niche_attr = [ sparse.lil_array((num_total_samples, model.n_neighbors * model.input_dim), dtype=np.float32) for _ in range(model.latent_dim) ]
+
+#     if model.extra_group_latent_dims:
+#         extra_group_attr = {}
+#         for group_name in model.extra_group_names:
+#             extra_group_attr[group_name] = [ 
+#                 sparse.lil_array((num_total_samples, (model.n_neighbors + 1) * model.extra_group_input_dims[group_name]), dtype=np.float32) for _ in range(model.extra_group_latent_dims[group_name]) 
+#             ]
+
+#     for batch in iter(dataloader):
+#         adata_idx, cell, neighbors, panel, slide_id, obs_feature_groups = model._unpack_batch(batch)
+
+#         B = len(adata_idx)
+        
+#         cell_inputs = cell.to(device=device).log1p()
+#         niche_inputs = neighbors.to(device=device).log1p().reshape(B,-1)
+
+#         all_inputs = [cell_inputs, niche_inputs]
+
+#         if model.extra_group_latent_dims:
+#             extra_group_inputs = {}
+#             for group_name in model.extra_group_names:
+#                 extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
+#                 all_inputs.append(extra_group_inputs[group_name])
+
+#         all_inputs = torch.cat(all_inputs, dim=1)
+
+#         # Compute IG for just this mini-batch
+#         batch_attributions = model_explainer.attribute(
+#             inputs=all_inputs,
+#             baselines=baseline,
+#             target=None,
+#             n_steps=n_steps,
+#             internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+#         )
+    
+#         logit_attr[adata_idx] += batch_attributions.cpu().numpy()
+    
+#         for dim_idx in range(model.latent_dim):
+#             batch_cell_attributions = cell_explainer.attribute(
+#                 inputs=cell_inputs,
+#                 baselines=baseline,
+#                 target=None,
+#                 additional_forward_args=(dim_idx),
+#                 n_steps=n_steps,
+#                 internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+#             )
+    
+#             cell_attr[dim_idx][adata_idx] += batch_cell_attributions.cpu().numpy()
+    
+#             batch_niche_attributions = niche_explainer.attribute(
+#                 inputs=niche_inputs,
+#                 baselines=baseline,
+#                 target=None,
+#                 additional_forward_args=(dim_idx),
+#                 n_steps=n_steps,
+#                 internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+#             )
+    
+#             niche_attr[dim_idx][adata_idx] += batch_niche_attributions.cpu().numpy()
+
+#             if model.extra_group_latent_dims:
+#                 for group_name in model.extra_group_names:
+#                     if dim_idx < model.extra_group_latent_dims[group_name]:
+#                         batch_extra_group_attributions = extra_groups_explainers[group_name].attribute(
+#                             inputs=extra_group_inputs[group_name],
+#                             baselines=baseline,
+#                             target=None,
+#                             additional_forward_args=(dim_idx),
+#                             n_steps=n_steps,
+#                             internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+#                         )
+            
+#                         extra_group_attr[group_name][dim_idx][adata_idx] += batch_extra_group_attributions.cpu().numpy()
+
+#     if model.extra_group_latent_dims:
+#         return logit_attr, cell_attr, niche_attr, extra_group_attr
+#     else:
+#         return logit_attr, cell_attr, niche_attr, {}
+
+# def explain_logits(model, datamodule, n_perms=20, n_steps=50, internal_chunk_size=3200, device='cuda'):
+#     model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))
+    
+#     total_extra_group_input_dims = 0
+    
+#     if model.extra_group_latent_dims:
+#         extra_groups_explainers = {}
+#         for group_name in model.extra_group_names:
+#             total_extra_group_input_dims += model.extra_group_input_dims[group_name]
+            
+#     # 1. Configuration
+#     latent_dimension_size = model.latent_dim
+    
+#     # if reference_indices == None:
+#     #     reference_indices = torch.arange(datamodule.adata.shape[0])
+    
+#     num_total_samples = datamodule.adata.shape[0]
+    
+#     datamodule.setup("fit")
+    
+#     # Container to hold final metrics
+#     logit_attr = torch.zeros((num_total_samples, (model.n_neighbors + 1) * (model.input_dim + total_extra_group_input_dims)), dtype=torch.float32, device=device)
+
+#     for perm in range(n_perms):
+        
+#         dataloader = datamodule.train_dataloader()
+        
+#         for idx, batch in enumerate(dataloader):
+#             adata_idx, cell, neighbors, panel, slide_id, obs_feature_groups = model._unpack_batch(batch)
+        
+#             B = len(adata_idx)
+            
+#             cell_inputs = cell.to(device=device).log1p()
+#             niche_inputs = neighbors.to(device=device).log1p().reshape(B,-1)
+#             slide_id = slide_id.to(device=device)
+        
+#             all_inputs = [cell_inputs, niche_inputs]
+        
+#             if model.extra_group_latent_dims:
+#                 extra_group_inputs = {}
+#                 for group_name in model.extra_group_names:
+#                     extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
+#                     all_inputs.append(extra_group_inputs[group_name])
+        
+#             all_inputs = torch.cat(all_inputs, dim=1)
+        
+#             all_inputs_perm = [cell_inputs[random_derangement_stratified(slide_id)], niche_inputs[random_derangement_stratified(slide_id)]]
+    
+#             if model.extra_group_latent_dims:
+#                 extra_group_inputs = {}
+#                 for group_name in model.extra_group_names:
+#                     extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
+#                     all_inputs_perm.append(extra_group_inputs[group_name][random_derangement_stratified(slide_id)])
+        
+#             all_inputs_perm = torch.cat(all_inputs_perm, dim=1)
+    
+#             # Compute IG for just this mini-batch
+#             batch_attributions = model_explainer.attribute(
+#                 inputs=all_inputs,
+#                 baselines=all_inputs_perm,
+#                 target=None,
+#                 n_steps=n_steps,
+#                 internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+#             )
+    
+#             logit_attr[adata_idx.to(device=device)] += batch_attributions / n_perms
+
+#     return logit_attr.cpu().numpy()
+
+
+# def explain_logits_block_permute(model, datamodule, n_perms=20, n_steps=50, internal_chunk_size=3200, device='cuda'):
+#     model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))
+    
+#     total_extra_group_input_dims = 0
+
+#     block_bounds = [0, model.input_dim, (model.n_neighbors+1) * model.input_dim]
+    
+#     if model.extra_group_latent_dims:
+#         extra_groups_explainers = {}
+#         for group_name in model.extra_group_names:
+#             total_extra_group_input_dims += model.extra_group_input_dims[group_name]
+#             block_bounds.append(block_bounds[-1] + (model.n_neighbors+1) * model.extra_group_input_dims[group_name])
+            
+#     # 1. Configuration
+#     latent_dimension_size = model.latent_dim
+    
+#     # if reference_indices == None:
+#     #     reference_indices = torch.arange(datamodule.adata.shape[0])
+    
+#     num_total_samples = datamodule.adata.shape[0]
+    
+#     datamodule.setup("fit")
+    
+#     # Container to hold final metrics
+#     logit_attr = torch.zeros((num_total_samples, (model.n_neighbors + 1) * (model.input_dim + total_extra_group_input_dims)), dtype=torch.float32, device=device)
+
+#     for perm in range(n_perms):
+
+#         print(f"Permutation {perm}")
+        
+#         dataloader = datamodule.train_dataloader()
+        
+#         for idx, batch in enumerate(dataloader):
+#             adata_idx, cell, neighbors, panel, slide_id, obs_feature_groups = model._unpack_batch(batch)
+        
+#             B = len(adata_idx)
+            
+#             cell_inputs = cell.to(device=device).log1p()
+#             niche_inputs = neighbors.to(device=device).log1p().reshape(B,-1)
+#             slide_id = slide_id.to(device=device)
+        
+#             all_inputs = [cell_inputs, niche_inputs]
+        
+#             if model.extra_group_latent_dims:
+#                 extra_group_inputs = {}
+#                 for group_name in model.extra_group_names:
+#                     extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
+#                     all_inputs.append(extra_group_inputs[group_name])
+        
+#             all_inputs = torch.cat(all_inputs, dim=1)
+
+#             perm_inds = random_derangement_stratified(slide_id)
+        
+#             all_inputs_perm = [cell_inputs[perm_inds], niche_inputs[perm_inds]]
+    
+#             if model.extra_group_latent_dims:
+#                 extra_group_inputs = {}
+#                 for group_name in model.extra_group_names:
+#                     extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
+#                     all_inputs_perm.append(extra_group_inputs[group_name][perm_inds])
+        
+#             # all_inputs_perm = torch.cat(all_inputs_perm, dim=1)
+
+#             for bidx in range(len(block_bounds)-1):
+#                 all_inputs_block_perm = all_inputs.clone()
+#                 all_inputs_block_perm[:,block_bounds[bidx]:block_bounds[bidx+1]] = all_inputs_perm[bidx]
+#                 # Compute IG for just this mini-batch
+#                 batch_attributions = model_explainer.attribute(
+#                     inputs=all_inputs,
+#                     baselines=all_inputs_block_perm,
+#                     target=None,
+#                     n_steps=n_steps,
+#                     internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+#                 )
+        
+#                 logit_attr[adata_idx.to(device=device),block_bounds[bidx]:block_bounds[bidx+1]] += batch_attributions[:,block_bounds[bidx]:block_bounds[bidx+1]] / n_perms
+
+#     return logit_attr.cpu().numpy()
+
+# def explain_logits_baseline(model, datamodule, baseline=0, n_steps=50, internal_chunk_size=3200, device='cuda'):
+#     model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))
+    
+#     total_extra_group_input_dims = 0
+    
+#     if model.extra_group_latent_dims:
+#         extra_groups_explainers = {}
+#         for group_name in model.extra_group_names:
+#             total_extra_group_input_dims += model.extra_group_input_dims[group_name]
+            
+#     # 1. Configuration
+#     latent_dimension_size = model.latent_dim
+    
+#     # if reference_indices == None:
+#     #     reference_indices = torch.arange(datamodule.adata.shape[0])
+    
+#     num_total_samples = datamodule.adata.shape[0]
+    
+#     datamodule.setup("fit")
+
+#     if not isinstance(baseline, int):
+#         baseline = torch.as_tensor(baseline, dtype=torch.float32, device=device)
+    
+#     # Container to hold final metrics
+#     logit_attr = torch.zeros((num_total_samples, (model.n_neighbors + 1) * (model.input_dim + total_extra_group_input_dims)), dtype=torch.float32, device=device)
+
+#     dataloader = datamodule.train_dataloader()
+        
+#     for idx, batch in enumerate(dataloader):
+#         adata_idx, cell, neighbors, panel, slide_id, obs_feature_groups = model._unpack_batch(batch)
+    
+#         B = len(adata_idx)
+        
+#         cell_inputs = cell.to(device=device).log1p()
+#         niche_inputs = neighbors.to(device=device).log1p().reshape(B,-1)
+#         slide_id = slide_id.to(device=device)
+    
+#         all_inputs = [cell_inputs, niche_inputs]
+    
+#         if model.extra_group_latent_dims:
+#             extra_group_inputs = {}
+#             for group_name in model.extra_group_names:
+#                 extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
+#                 all_inputs.append(extra_group_inputs[group_name])
+    
+#         all_inputs = torch.cat(all_inputs, dim=1)
+    
+#         # all_inputs_perm = [cell_inputs[random_derangement_stratified(slide_id)], niche_inputs[random_derangement_stratified(slide_id)]]
+
+#         # if model.extra_group_latent_dims:
+#         #     extra_group_inputs = {}
+#         #     for group_name in model.extra_group_names:
+#         #         extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
+#         #         all_inputs_perm.append(extra_group_inputs[group_name][random_derangement_stratified(slide_id)])
+    
+#         # all_inputs_perm = torch.cat(all_inputs_perm, dim=1)
+
+#         # Compute IG for just this mini-batch
+#         batch_attributions = model_explainer.attribute(
+#             inputs=all_inputs,
+#             baselines=baseline,
+#             target=None,
+#             n_steps=n_steps,
+#             internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+#         )
+
+#         logit_attr[adata_idx.to(device=device)] += batch_attributions
+
+#     return logit_attr.cpu().numpy()
+
+# def explain_gene_logits_baseline(model, datamodule, n_steps=50, internal_chunk_size=3200, device='cuda'):
+#     model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))
+    
+#     total_extra_group_input_dims = 0
+    
+#     if model.extra_group_latent_dims:
+#         extra_groups_explainers = {}
+#         for group_name in model.extra_group_names:
+#             total_extra_group_input_dims += model.extra_group_input_dims[group_name]
+            
+#     # 1. Configuration
+#     latent_dimension_size = model.latent_dim
+    
+#     # if reference_indices == None:
+#     #     reference_indices = torch.arange(datamodule.adata.shape[0])
+    
+#     num_total_samples = datamodule.adata.shape[0]
+    
+#     datamodule.setup("fit")
+
+#     # if not isinstance(baseline, int):
+#     #     baseline = torch.as_tensor(baseline, dtype=torch.float32, device=device)
+    
+#     # Container to hold final metrics
+#     logit_attr = torch.zeros((num_total_samples, (model.n_neighbors + 1) * (model.input_dim + total_extra_group_input_dims)), dtype=torch.float32, device=device)
+
+#     dataloader = datamodule.train_dataloader()
+        
+#     for idx, batch in enumerate(dataloader):
+#         adata_idx, cell, neighbors, panel, slide_id, obs_feature_groups = model._unpack_batch(batch)
+    
+#         B = len(adata_idx)
+        
+#         cell_inputs = cell.to(device=device).log1p()
+#         niche_inputs = neighbors.to(device=device).log1p().reshape(B,-1)
+#         slide_id = slide_id.to(device=device)
+    
+#         all_inputs = [cell_inputs, niche_inputs]
+    
+#         if model.extra_group_latent_dims:
+#             extra_group_inputs = {}
+#             for group_name in model.extra_group_names:
+#                 extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
+#                 all_inputs.append(extra_group_inputs[group_name])
+    
+#         all_inputs = torch.cat(all_inputs, dim=1)
+    
+#         # all_inputs_perm = [cell_inputs[random_derangement_stratified(slide_id)], niche_inputs[random_derangement_stratified(slide_id)]]
+
+#         # if model.extra_group_latent_dims:
+#         #     extra_group_inputs = {}
+#         #     for group_name in model.extra_group_names:
+#         #         extra_group_inputs[group_name] = torch.cat([obs_feature_groups[group_name]['cell'], obs_feature_groups[group_name]['neighbors'].reshape(B,-1)], dim=1).to(device=device)
+#         #         all_inputs_perm.append(extra_group_inputs[group_name][random_derangement_stratified(slide_id)])
+    
+#         # all_inputs_perm = torch.cat(all_inputs_perm, dim=1)
+
+#         # Compute IG for just this mini-batch
+#         batch_attributions = model_explainer.attribute(
+#             inputs=all_inputs,
+#             baselines=torch.cat([torch.zeros_like(all_inputs[:,:(model.n_neighbors + 1) * model.input_dim]), all_inputs[:,(model.n_neighbors + 1) * model.input_dim:]], dim=1),
+#             target=None,
+#             n_steps=n_steps,
+#             internal_batch_size=internal_chunk_size # Must be >= external_batch_size
+#         )
+
+#         logit_attr[adata_idx.to(device=device)] += batch_attributions
+
+#     return logit_attr.cpu().numpy()
+
+# def explain_logits_block_baseline(
+#     model,
+#     datamodule,
+#     n_steps=50,
+#     internal_chunk_size=3200,
+#     device="cuda",
+#     cluster_keys=None,
+# ):
+#     """
+#     Compute Integrated Gradients logit attributions using block-specific
+#     zero baselines.
+
+#     Parameters
+#     ----------
+#     model
+#         Trained CIRCAModel.
+#     datamodule
+#         Data module containing `adata` and a training dataloader.
+#     n_steps
+#         Number of Integrated Gradients approximation steps.
+#     internal_chunk_size
+#         Captum internal batch size. Must be at least the external batch size.
+#     device
+#         Torch device.
+#     cluster_keys
+#         Optional column or list of columns from `datamodule.adata.obs`.
+
+#         If provided, attributions are averaged within each cluster. Multiple
+#         keys define joint clusters based on observed combinations.
+
+#     Returns
+#     -------
+#     Without cluster_keys
+#         logit_attr : np.ndarray
+#             Per-observation attributions with shape
+#             [n_observations, total_input_dimensions].
+
+#     With cluster_keys
+#         logit_attr : np.ndarray
+#             Mean cluster-level attributions with shape
+#             [n_clusters, total_input_dimensions].
+
+#         cluster_labels : list
+#             Labels corresponding to the first axis of `logit_attr`. When
+#             multiple cluster keys are used, labels are tuples.
+#     """
+#     device = torch.device(device)
+
+#     model_explainer = IntegratedGradients(
+#         CIRCA_Wrapper(model).to(device)
+#     )
+
+#     # ---------------------------------------------------------------
+#     # Define input blocks
+#     # ---------------------------------------------------------------
+#     total_extra_group_input_dims = 0
+
+#     block_bounds = [
+#         0,
+#         model.input_dim,
+#         (model.n_neighbors + 1) * model.input_dim,
+#     ]
+
+#     if model.extra_group_latent_dims:
+#         for group_name in model.extra_group_names:
+#             group_input_dim = model.extra_group_input_dims[group_name]
+#             total_extra_group_input_dims += group_input_dim
+
+#             block_bounds.append(
+#                 block_bounds[-1]
+#                 + (model.n_neighbors + 1) * group_input_dim
+#             )
+
+#     total_input_dims = (
+#         model.n_neighbors + 1
+#     ) * (
+#         model.input_dim + total_extra_group_input_dims
+#     )
+
+#     if block_bounds[-1] != total_input_dims:
+#         raise RuntimeError(
+#             "The calculated block boundaries do not match the total "
+#             f"input size: {block_bounds[-1]} != {total_input_dims}."
+#         )
+
+#     # ---------------------------------------------------------------
+#     # Construct observation-to-cluster mappings
+#     # ---------------------------------------------------------------
+#     aggregate_by_cluster = cluster_keys is not None
+
+#     if aggregate_by_cluster:
+#         if isinstance(cluster_keys, str):
+#             cluster_keys = [cluster_keys]
+#         else:
+#             cluster_keys = list(cluster_keys)
+
+#         if not cluster_keys:
+#             raise ValueError("cluster_keys cannot be an empty list.")
+
+#         missing_keys = [
+#             key
+#             for key in cluster_keys
+#             if key not in datamodule.adata.obs.columns
+#         ]
+
+#         if missing_keys:
+#             raise KeyError(
+#                 f"Cluster keys not found in adata.obs: {missing_keys}"
+#             )
+
+#         cluster_frame = datamodule.adata.obs[cluster_keys]
+#         valid_cluster_mask = (
+#             cluster_frame.notna().all(axis=1).to_numpy()
+#         )
+
+#         if len(cluster_keys) == 1:
+#             valid_labels = cluster_frame.loc[
+#                 valid_cluster_mask,
+#                 cluster_keys[0],
+#             ]
+
+#             valid_codes, unique_labels = pd.factorize(
+#                 valid_labels,
+#                 sort=False,
+#             )
+
+#             cluster_labels = unique_labels.tolist()
+
+#         else:
+#             valid_labels = pd.MultiIndex.from_frame(
+#                 cluster_frame.loc[valid_cluster_mask]
+#             )
+
+#             valid_codes, unique_labels = pd.factorize(
+#                 valid_labels,
+#                 sort=False,
+#             )
+
+#             cluster_labels = unique_labels.tolist()
+
+#         # Observations missing any requested annotation receive code -1
+#         # and are excluded from cluster-level aggregation.
+#         observation_cluster_codes = np.full(
+#             datamodule.adata.n_obs,
+#             -1,
+#             dtype=np.int64,
+#         )
+
+#         observation_cluster_codes[valid_cluster_mask] = valid_codes
+
+#         observation_cluster_codes = torch.as_tensor(
+#             observation_cluster_codes,
+#             dtype=torch.long,
+#         )
+
+#         n_clusters = len(cluster_labels)
+
+#         logit_attr = torch.zeros(
+#             (n_clusters, total_input_dims),
+#             dtype=torch.float32,
+#             device=device,
+#         )
+
+#         cluster_counts = torch.zeros(
+#             n_clusters,
+#             dtype=torch.long,
+#             device=device,
+#         )
+
+#     else:
+#         num_total_samples = datamodule.adata.n_obs
+
+#         logit_attr = torch.zeros(
+#             (num_total_samples, total_input_dims),
+#             dtype=torch.float32,
+#             device=device,
+#         )
+
+#     # ---------------------------------------------------------------
+#     # Attribution loop
+#     # ---------------------------------------------------------------
+#     datamodule.setup("fit")
+#     dataloader = datamodule.train_dataloader()
+
+#     for batch in dataloader:
+#         (
+#             adata_idx,
+#             cell,
+#             neighbors,
+#             panel,
+#             slide_id,
+#             obs_feature_groups,
+#         ) = model._unpack_batch(batch)
+
+#         B = len(adata_idx)
+
+#         # Keep a CPU copy for indexing precomputed observation labels.
+#         batch_adata_idx_cpu = torch.as_tensor(
+#             adata_idx,
+#             dtype=torch.long,
+#             device="cpu",
+#         )
+
+#         batch_adata_idx_device = batch_adata_idx_cpu.to(device)
+
+#         cell_inputs = cell.to(
+#             device=device,
+#             dtype=torch.float32,
+#         ).log1p()
+
+#         niche_inputs = neighbors.to(
+#             device=device,
+#             dtype=torch.float32,
+#         ).log1p().reshape(B, -1)
+
+#         all_inputs = [
+#             cell_inputs,
+#             niche_inputs,
+#         ]
+
+#         if model.extra_group_latent_dims:
+#             for group_name in model.extra_group_names:
+#                 group_cell = obs_feature_groups[group_name][
+#                     "cell"
+#                 ]
+
+#                 group_neighbors = obs_feature_groups[group_name][
+#                     "neighbors"
+#                 ].reshape(B, -1)
+
+#                 group_inputs = torch.cat(
+#                     [group_cell, group_neighbors],
+#                     dim=1,
+#                 ).to(
+#                     device=device,
+#                     dtype=torch.float32,
+#                 )
+
+#                 all_inputs.append(group_inputs)
+
+#         all_inputs = torch.cat(all_inputs, dim=1)
+
+#         if all_inputs.shape[1] != total_input_dims:
+#             raise RuntimeError(
+#                 "Concatenated input dimensions do not match the "
+#                 f"expected size: {all_inputs.shape[1]} != "
+#                 f"{total_input_dims}."
+#             )
+
+#         if aggregate_by_cluster:
+#             batch_cluster_codes = observation_cluster_codes[
+#                 batch_adata_idx_cpu
+#             ].to(device)
+
+#             valid_cluster_mask_batch = batch_cluster_codes >= 0
+#             valid_cluster_codes = batch_cluster_codes[
+#                 valid_cluster_mask_batch
+#             ]
+
+#             # Count each observation once, not once per input block.
+#             if valid_cluster_codes.numel() > 0:
+#                 cluster_counts += torch.bincount(
+#                     valid_cluster_codes,
+#                     minlength=n_clusters,
+#                 )
+
+#         # -----------------------------------------------------------
+#         # Explain each input block relative to a block-zero baseline
+#         # -----------------------------------------------------------
+#         for block_idx in range(len(block_bounds) - 1):
+#             block_start = block_bounds[block_idx]
+#             block_end = block_bounds[block_idx + 1]
+
+#             all_inputs_block_baseline = all_inputs.clone()
+#             all_inputs_block_baseline[
+#                 :, block_start:block_end
+#             ] = 0
+
+#             batch_attributions = model_explainer.attribute(
+#                 inputs=all_inputs,
+#                 baselines=all_inputs_block_baseline,
+#                 target=None,
+#                 n_steps=n_steps,
+#                 internal_batch_size=internal_chunk_size,
+#             )
+
+#             block_attributions = batch_attributions[
+#                 :, block_start:block_end
+#             ]
+
+#             if aggregate_by_cluster:
+#                 if valid_cluster_codes.numel() > 0:
+#                     logit_attr[
+#                         :, block_start:block_end
+#                     ].index_add_(
+#                         0,
+#                         valid_cluster_codes,
+#                         block_attributions[
+#                             valid_cluster_mask_batch
+#                         ],
+#                     )
+
+#             else:
+#                 logit_attr[
+#                     batch_adata_idx_device,
+#                     block_start:block_end,
+#                 ] += block_attributions
+
+#     # ---------------------------------------------------------------
+#     # Convert cluster sums into cluster means
+#     # ---------------------------------------------------------------
+#     if aggregate_by_cluster:
+#         empty_cluster_indices = torch.where(
+#             cluster_counts == 0
+#         )[0]
+
+#         if empty_cluster_indices.numel() > 0:
+#             empty_labels = [
+#                 cluster_labels[i]
+#                 for i in empty_cluster_indices.cpu().tolist()
+#             ]
+
+#             raise RuntimeError(
+#                 "Some clusters had no observations in the training "
+#                 f"dataloader: {empty_labels}. This can occur if the "
+#                 "dataloader uses a subset sampler or drop_last=True."
+#             )
+
+#         logit_attr = logit_attr / cluster_counts.to(
+#             dtype=logit_attr.dtype
+#         ).unsqueeze(1)
+
+#     logit_attr = logit_attr.detach().cpu().numpy()
+
+#     if aggregate_by_cluster:
+#         return logit_attr, cluster_labels
+
+#     return logit_attr
+
+# def explain_factors(
+#     model,
+#     datamodule,
+#     n_steps=50,
+#     internal_chunk_size=3200,
+#     device="cuda",
+#     cluster_keys=None,
+# ):
+#     """
+#     Compute Integrated Gradients attributions for cell, niche, and extra-group
+#     latent factors.
+
+#     Parameters
+#     ----------
+#     model
+#         Trained model.
+#     datamodule
+#         Data module containing `adata` and a prediction dataloader.
+#     n_steps
+#         Number of Integrated Gradients approximation steps.
+#     internal_chunk_size
+#         Captum internal batch size.
+#     device
+#         Torch device.
+#     cluster_keys
+#         Optional observation column or list of columns in
+#         `datamodule.adata.obs`.
+
+#         If one key is given, attributions are averaged within each category.
+#         If multiple keys are given, attributions are averaged within each
+#         observed combination of categories.
+
+#     Returns
+#     -------
+#     Without cluster_keys
+#         cell_attr, niche_attr, extra_group_attr
+
+#         This preserves the original behavior: signed and absolute
+#         attributions are summed across all observations.
+
+#     With cluster_keys
+#         cell_attr, niche_attr, extra_group_attr, cluster_labels
+
+#         Arrays have shapes:
+
+#         cell_attr:
+#             [n_clusters, latent_dim, 2, input_dim]
+
+#         niche_attr:
+#             [n_clusters, latent_dim, 2, n_neighbors * input_dim]
+
+#         extra_group_attr[group_name]:
+#             [
+#                 n_clusters,
+#                 extra_group_latent_dim,
+#                 2,
+#                 (n_neighbors + 1) * extra_group_input_dim,
+#             ]
+
+#         Axis 2 contains:
+#             0: mean signed attribution
+#             1: mean absolute attribution
+
+#         `cluster_labels[i]` identifies cluster axis position `i`.
+#     """
+#     device = torch.device(device)
+
+#     cell_explainer = IntegratedGradients(
+#         Cell_Embedding_Wrapper(model).to(device)
+#     )
+#     niche_explainer = IntegratedGradients(
+#         Niche_Embedding_Wrapper(model).to(device)
+#     )
+
+#     # ---------------------------------------------------------------
+#     # Construct observation-to-cluster mappings
+#     # ---------------------------------------------------------------
+#     aggregate_by_cluster = cluster_keys is not None
+
+#     if aggregate_by_cluster:
+#         if isinstance(cluster_keys, str):
+#             cluster_keys = [cluster_keys]
+#         else:
+#             cluster_keys = list(cluster_keys)
+
+#         missing_keys = [
+#             key for key in cluster_keys
+#             if key not in datamodule.adata.obs.columns
+#         ]
+#         if missing_keys:
+#             raise KeyError(
+#                 f"Cluster keys not found in adata.obs: {missing_keys}"
+#             )
+
+#         cluster_frame = datamodule.adata.obs[cluster_keys]
+#         valid_cluster_mask = cluster_frame.notna().all(axis=1).to_numpy()
+
+#         # Factorize only rows having complete cluster annotations.
+#         if len(cluster_keys) == 1:
+#             valid_labels = cluster_frame.loc[
+#                 valid_cluster_mask, cluster_keys[0]
+#             ]
+#             valid_codes, unique_labels = pd.factorize(
+#                 valid_labels,
+#                 sort=False,
+#             )
+#             cluster_labels = unique_labels.tolist()
+#         else:
+#             valid_labels = pd.MultiIndex.from_frame(
+#                 cluster_frame.loc[valid_cluster_mask]
+#             )
+#             valid_codes, unique_labels = pd.factorize(
+#                 valid_labels,
+#                 sort=False,
+#             )
+#             cluster_labels = unique_labels.tolist()
+
+#         # -1 indicates observations excluded because at least one cluster
+#         # annotation was missing.
+#         observation_cluster_codes = np.full(
+#             datamodule.adata.n_obs,
+#             -1,
+#             dtype=np.int64,
+#         )
+#         observation_cluster_codes[valid_cluster_mask] = valid_codes
+
+#         observation_cluster_codes = torch.as_tensor(
+#             observation_cluster_codes,
+#             dtype=torch.long,
+#         )
+
+#         n_clusters = len(cluster_labels)
+#         cluster_counts = torch.zeros(
+#             n_clusters,
+#             dtype=torch.long,
+#             device=device,
+#         )
+
+#         leading_shape = (n_clusters,)
+#     else:
+#         cluster_labels = None
+#         leading_shape = ()
+
+#     # ---------------------------------------------------------------
+#     # Extra-group explainers and baselines
+#     # ---------------------------------------------------------------
+#     extra_groups_explainers = {}
+#     extra_groups_baselines = {}
+
+#     if model.extra_group_latent_dims:
+#         for group_name in model.extra_group_names:
+#             feature_names = list(
+#                 datamodule.obs_feature_groups[group_name]
+#             )
+
+#             minimum_values = torch.as_tensor(
+#                 datamodule.adata.obs[feature_names]
+#                 .to_numpy()
+#                 .min(axis=0),
+#                 dtype=torch.float32,
+#                 device=device,
+#             ).reshape(1, -1)
+
+#             extra_groups_baselines[group_name] = minimum_values.repeat(
+#                 1,
+#                 model.n_neighbors + 1,
+#             )
+
+#             extra_groups_explainers[group_name] = IntegratedGradients(
+#                 ExtraGroup_Embedding_Wrapper(
+#                     model,
+#                     group_name,
+#                 ).to(device)
+#             )
+
+#     # ---------------------------------------------------------------
+#     # Allocate attribution accumulators
+#     # ---------------------------------------------------------------
+#     cell_attr = torch.zeros(
+#         leading_shape + (
+#             model.latent_dim,
+#             2,
+#             model.input_dim,
+#         ),
+#         dtype=torch.float32,
+#         device=device,
+#     )
+
+#     niche_attr = torch.zeros(
+#         leading_shape + (
+#             model.latent_dim,
+#             2,
+#             model.n_neighbors * model.input_dim,
+#         ),
+#         dtype=torch.float32,
+#         device=device,
+#     )
+
+#     extra_group_attr = {}
+
+#     if model.extra_group_latent_dims:
+#         for group_name in model.extra_group_names:
+#             extra_group_attr[group_name] = torch.zeros(
+#                 leading_shape + (
+#                     model.extra_group_latent_dims[group_name],
+#                     2,
+#                     (model.n_neighbors + 1)
+#                     * model.extra_group_input_dims[group_name],
+#                 ),
+#                 dtype=torch.float32,
+#                 device=device,
+#             )
+
+#     # ---------------------------------------------------------------
+#     # Helper for grouped accumulation
+#     # ---------------------------------------------------------------
+#     def accumulate_cluster_attributions(
+#         output,
+#         factor_idx,
+#         batch_attributions,
+#         batch_cluster_codes,
+#     ):
+#         """
+#         Accumulate [B, F] attributions into [C, D, 2, F].
+#         """
+#         valid = batch_cluster_codes >= 0
+
+#         if not valid.any():
+#             return
+
+#         valid_codes = batch_cluster_codes[valid]
+#         valid_attr = batch_attributions[valid]
+
+#         output[:, factor_idx, 0].index_add_(
+#             0,
+#             valid_codes,
+#             valid_attr,
+#         )
+#         output[:, factor_idx, 1].index_add_(
+#             0,
+#             valid_codes,
+#             valid_attr.abs(),
+#         )
+
+#     # ---------------------------------------------------------------
+#     # Attribution loop
+#     # ---------------------------------------------------------------
+#     datamodule.setup("predict")
+#     dataloader = datamodule.predict_dataloader()
+
+#     for batch in dataloader:
+#         (
+#             adata_idx,
+#             cell,
+#             neighbors,
+#             panel,
+#             slide_id,
+#             obs_feature_groups,
+#         ) = model._unpack_batch(batch)
+
+#         B = len(adata_idx)
+
+#         cell_inputs = cell.to(
+#             device=device,
+#             dtype=torch.float32,
+#         ).log1p()
+
+#         niche_inputs = neighbors.to(
+#             device=device,
+#             dtype=torch.float32,
+#         ).log1p().reshape(B, -1)
+
+#         if aggregate_by_cluster:
+#             # adata_idx indexes the original adata observation axis.
+#             batch_adata_idx = torch.as_tensor(
+#                 adata_idx,
+#                 dtype=torch.long,
+#                 device="cpu",
+#             )
+
+#             batch_cluster_codes = observation_cluster_codes[
+#                 batch_adata_idx
+#             ].to(device)
+
+#             valid_codes = batch_cluster_codes[
+#                 batch_cluster_codes >= 0
+#             ]
+
+#             if valid_codes.numel() > 0:
+#                 cluster_counts += torch.bincount(
+#                     valid_codes,
+#                     minlength=n_clusters,
+#                 )
+
+#         extra_group_inputs = {}
+
+#         if model.extra_group_latent_dims:
+#             for group_name in model.extra_group_names:
+#                 extra_group_inputs[group_name] = torch.cat(
+#                     [
+#                         obs_feature_groups[group_name]["cell"],
+#                         obs_feature_groups[group_name]["neighbors"].reshape(
+#                             B,
+#                             -1,
+#                         ),
+#                     ],
+#                     dim=1,
+#                 ).to(
+#                     device=device,
+#                     dtype=torch.float32,
+#                 )
+
+#         for dim_idx in range(model.latent_dim):
+#             batch_cell_attributions = cell_explainer.attribute(
+#                 inputs=cell_inputs,
+#                 baselines=0,
+#                 target=None,
+#                 additional_forward_args=dim_idx,
+#                 n_steps=n_steps,
+#                 internal_batch_size=internal_chunk_size,
+#             )
+
+#             batch_niche_attributions = niche_explainer.attribute(
+#                 inputs=niche_inputs,
+#                 baselines=0,
+#                 target=None,
+#                 additional_forward_args=dim_idx,
+#                 n_steps=n_steps,
+#                 internal_batch_size=internal_chunk_size,
+#             )
+
+#             if aggregate_by_cluster:
+#                 accumulate_cluster_attributions(
+#                     cell_attr,
+#                     dim_idx,
+#                     batch_cell_attributions,
+#                     batch_cluster_codes,
+#                 )
+#                 accumulate_cluster_attributions(
+#                     niche_attr,
+#                     dim_idx,
+#                     batch_niche_attributions,
+#                     batch_cluster_codes,
+#                 )
+#             else:
+#                 cell_attr[dim_idx, 0] += (
+#                     batch_cell_attributions.sum(dim=0)
+#                 )
+#                 cell_attr[dim_idx, 1] += (
+#                     batch_cell_attributions.abs().sum(dim=0)
+#                 )
+
+#                 niche_attr[dim_idx, 0] += (
+#                     batch_niche_attributions.sum(dim=0)
+#                 )
+#                 niche_attr[dim_idx, 1] += (
+#                     batch_niche_attributions.abs().sum(dim=0)
+#                 )
+
+#             if model.extra_group_latent_dims:
+#                 for group_name in model.extra_group_names:
+#                     if (
+#                         dim_idx
+#                         >= model.extra_group_latent_dims[group_name]
+#                     ):
+#                         continue
+
+#                     batch_extra_attributions = (
+#                         extra_groups_explainers[group_name].attribute(
+#                             inputs=extra_group_inputs[group_name],
+#                             baselines=extra_groups_baselines[group_name],
+#                             target=None,
+#                             additional_forward_args=dim_idx,
+#                             n_steps=n_steps,
+#                             internal_batch_size=internal_chunk_size,
+#                         )
+#                     )
+
+#                     if aggregate_by_cluster:
+#                         accumulate_cluster_attributions(
+#                             extra_group_attr[group_name],
+#                             dim_idx,
+#                             batch_extra_attributions,
+#                             batch_cluster_codes,
+#                         )
+#                     else:
+#                         extra_group_attr[group_name][
+#                             dim_idx, 0
+#                         ] += batch_extra_attributions.sum(dim=0)
+
+#                         extra_group_attr[group_name][
+#                             dim_idx, 1
+#                         ] += batch_extra_attributions.abs().sum(dim=0)
+
+#     # ---------------------------------------------------------------
+#     # Convert cluster sums to means
+#     # ---------------------------------------------------------------
+#     if aggregate_by_cluster:
+#         if torch.any(cluster_counts == 0):
+#             empty_indices = (
+#                 torch.where(cluster_counts == 0)[0].cpu().tolist()
+#             )
+#             empty_labels = [
+#                 cluster_labels[i] for i in empty_indices
+#             ]
+#             raise RuntimeError(
+#                 "Some clusters had no observations in the prediction "
+#                 f"dataloader: {empty_labels}"
+#             )
+
+#         denominator = cluster_counts.to(
+#             dtype=torch.float32
+#         ).reshape(n_clusters, 1, 1, 1)
+
+#         cell_attr = cell_attr / denominator
+#         niche_attr = niche_attr / denominator
+
+#         for group_name in extra_group_attr:
+#             extra_group_attr[group_name] = (
+#                 extra_group_attr[group_name] / denominator
+#             )
+
+#     # ---------------------------------------------------------------
+#     # Move final outputs to CPU
+#     # ---------------------------------------------------------------
+#     cell_attr = cell_attr.detach().cpu().numpy()
+#     niche_attr = niche_attr.detach().cpu().numpy()
+
+#     extra_group_attr = {
+#         group_name: values.detach().cpu().numpy()
+#         for group_name, values in extra_group_attr.items()
+#     }
+
+#     if aggregate_by_cluster:
+#         return (
+#             cell_attr,
+#             niche_attr,
+#             extra_group_attr,
+#             cluster_labels,
+#         )
+
+#     return cell_attr, niche_attr, extra_group_attr
 
 # def explain_logits_block_baseline(model, datamodule, n_steps=50, internal_chunk_size=3200, device='cuda'):
 #     model_explainer = IntegratedGradients(CIRCA_Wrapper(model).to(device))

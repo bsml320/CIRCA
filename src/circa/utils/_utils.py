@@ -21,6 +21,117 @@ def maxAbsScale(matrix):
     maxabs = np.abs(matrix).max()
     return matrix / maxabs
 
+def w_to_directed(w, zero_tolerance=1e-10):
+    """ Convert w to directed graph
+    Args:
+        w: [dim, dim, 2, group-pair]
+        zero_tolerance: edges smaller than this value is undertermined
+    Returns:
+        wdir: directed w, NaN if not determined
+    """
+
+    num_dim, _, _, num_comb = w.shape
+    wdir = w.copy()
+    for c in range(num_comb):
+        for i in range(num_dim):
+            for j in range(num_dim):
+                if np.abs(wdir[i, j, 0, c]) > np.abs(wdir[j, i, 1, c]):
+                    wdir[j, i, 1, c] = 0
+                elif np.abs(wdir[i, j, 0, c]) < np.abs(wdir[j, i, 1, c]):
+                    wdir[i, j, 0, c] = 0
+                elif (np.abs(wdir[i, j, 0, c]) == np.abs(wdir[j, i, 1, c])) and (np.abs(wdir[i, j, 0, c]) > zero_tolerance):
+                    # cannot determine the direction
+                    wdir[i, j, 0, c] = np.nan
+                    wdir[j, i, 1, c] = np.nan
+
+    return wdir
+
+def w_threshold(w, thresh_ratio=0, comb_wise=False):
+    """ Apply threshold to w
+    Args:
+        w: [dim, dim, 2, group-pair]
+        thresh_ratio: Threshold ratio compared to the maximum absolute value
+        comb_wise: Evaluate for each group-combination (True) or not (False)
+    Returns:
+        wthresh: thresholded w
+    """
+
+    num_node, _, _, num_comb = w.shape
+    if comb_wise:
+        wthresh = np.zeros_like(w)
+        for c in range(num_comb):
+            wc = w[:, :, :, c].copy()
+            thval = np.max(np.abs(wc)) * thresh_ratio
+            wc[np.abs(wc) <= thval] = 0
+            wthresh[:, :, :, c] = wc
+    else:
+        wthresh = w.copy()
+        thval = np.max(np.abs(wthresh)) * thresh_ratio
+        wthresh[np.abs(wthresh) <= thval] = 0
+
+    return wthresh
+
+def find_elbow(x, y, *, normalize=False):
+    """Identify the point furthest from the line connecting the endpoints.
+
+    Parameters
+    ----------
+    x : array-like
+        Sparsity values, ordered from lowest to highest.
+    y : array-like
+        Corresponding model performance values.
+    normalize : bool, default=True
+        Scale both axes to [0, 1] before computing distances.
+
+    Returns
+    -------
+    elbow_idx : int
+        Index of the selected elbow point.
+    distances : np.ndarray
+        Perpendicular distance of each point from the line
+        connecting the endpoints.
+    """
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+
+    if x.ndim != 1 or y.ndim != 1 or x.shape != y.shape:
+        raise ValueError('x and y must be matching one-dimensional arrays')
+
+    if len(x) < 3:
+        raise ValueError('At least three points are required')
+
+    if not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError('x and y must contain finite values')
+
+    if np.any(np.diff(x) <= 0):
+        raise ValueError('x must be strictly increasing')
+
+    # If performance is constant, select the sparsest graph.
+    if np.ptp(y) < 1e-12:
+        return len(x) - 1, np.zeros(len(x))
+
+    if normalize:
+        x = (x - x.min()) / np.ptp(x)
+        y = (y - y.min()) / np.ptp(y)
+
+    points = np.column_stack((x, y))
+
+    start = points[0]
+    end = points[-1]
+    line = end - start
+
+    offsets = points - start
+
+    distances = np.abs(
+        line[0] * offsets[:, 1] -
+        line[1] * offsets[:, 0]
+    ) / np.linalg.norm(line)
+
+    # Exclude the endpoints from elbow selection.
+    elbow_idx = int(np.argmax(distances[1:-1])) + 1
+
+    return elbow_idx, distances
+
 def correlation(x, y, method='Pearson'):
     """Evaluate correlation
      Args:
@@ -41,20 +152,6 @@ def correlation(x, y, method='Pearson'):
     elif method == 'Spearman':
         x = scipy.stats.rankdata(x.copy(), axis=0).T
         y = scipy.stats.rankdata(y.copy(), axis=0).T
-    elif method == 'Binned':
-        n_bins = 20
-        quantiles = np.linspace(0, 1, n_bins + 1)
-        x_bin_edges = np.quantile(x.copy(), q=quantiles, axis=0)
-        x_bin_indices = np.zeros_like(x, dtype=int)
-        for i in range(x.shape[1]):
-            x_bin_indices[:, i] = np.digitize(x[:, i], x_bin_edges[:, i])
-        x = x_bin_indices.T
-        
-        y_bin_edges = np.quantile(y.copy(), q=quantiles, axis=0)
-        y_bin_indices = np.zeros_like(y, dtype=int)
-        for i in range(y.shape[1]):
-            y_bin_indices[:, i] = np.digitize(y[:, i], y_bin_edges[:, i])
-        y = y_bin_indices.T
     else:
         raise ValueError
         
@@ -108,8 +205,6 @@ def correlation_greedy(x, y, method='Pearson'):
             Correlation method:
                 'Pearson'
                 'Spearman'
-                'Binned'
-
     Returns:
         corr_sort:
             Correlation matrix between y and reordered x.
@@ -143,35 +238,9 @@ def correlation_greedy(x, y, method='Pearson'):
         x = scipy.stats.rankdata(x.copy(), axis=0).T
         y = scipy.stats.rankdata(y.copy(), axis=0).T
 
-    elif method == 'Binned':
-        n_bins = 20
-        quantiles = np.linspace(0, 1, n_bins + 1)
-
-        x_bin_edges = np.quantile(x.copy(), q=quantiles, axis=0)
-        x_bin_indices = np.zeros_like(x, dtype=int)
-
-        for i in range(x.shape[1]):
-            x_bin_indices[:, i] = np.digitize(
-                x[:, i],
-                x_bin_edges[:, i]
-            )
-
-        x = x_bin_indices.T
-
-        y_bin_edges = np.quantile(y.copy(), q=quantiles, axis=0)
-        y_bin_indices = np.zeros_like(y, dtype=int)
-
-        for i in range(y.shape[1]):
-            y_bin_indices[:, i] = np.digitize(
-                y[:, i],
-                y_bin_edges[:, i]
-            )
-
-        y = y_bin_indices.T
-
     else:
         raise ValueError(
-            "method must be 'Pearson', 'Spearman', or 'Binned'"
+            "method must be 'Pearson' or 'Spearman'"
         )
 
     dimx = x.shape[0]
@@ -251,6 +320,67 @@ def correlation_greedy(x, y, method='Pearson'):
     corr_sort = corr_sort[:dimy, dimy:]
 
     return corr_sort, sort_idx, x_sort, matched_pairs
+
+def correlation_threshold(x, y, min_abs_corr=0.4, method='Pearson'):
+    """Evaluate correlation
+     Args:
+         x: data to be sorted
+         y: target data
+         method: correlation method ('Pearson' or 'Spearman')
+     Returns:
+         corr_sort: correlation matrix between x and y (after sorting)
+         sort_idx: sorting index
+         x_sort: x after sorting
+     """
+
+    print('Calculating correlation...')
+
+    if method == 'Pearson':
+        x = x.copy().T
+        y = y.copy().T
+    elif method == 'Spearman':
+        x = scipy.stats.rankdata(x.copy(), axis=0).T
+        y = scipy.stats.rankdata(y.copy(), axis=0).T
+    else:
+        raise ValueError
+
+    dimx = x.shape[0]
+    dimy = y.shape[0]
+
+    corr = np.corrcoef(y, x)
+    corr = corr[0:dimy, dimy:]
+
+    if np.max(np.isnan(corr)):
+        raise ValueError
+
+    abs_corr = np.abs(corr)
+
+    # margins = symmetric_candidate_margins(abs_corr)
+
+    score = abs_corr # + np.maximum(margins, 0)
+    valid = (abs_corr >= min_abs_corr) # & (margins >= min_margin)
+    score = np.where(valid, score, -1e-6)
+
+    # sort
+    from scipy.optimize import linear_sum_assignment
+    row_ind, col_ind = linear_sum_assignment(-score)
+
+    sort_idx = col_ind
+    sort_idx_other = np.setdiff1d(np.arange(0, dimx), sort_idx)
+    sort_idx = np.concatenate([sort_idx, sort_idx_other])
+
+    assign_mask = np.diag(score[:, sort_idx]>0)
+
+    x_sort = x[sort_idx, :]
+
+    # re-calculate correlation
+    corr_sort = np.corrcoef(y, x_sort)
+    corr_sort = corr_sort[0:dimy, dimy:]
+
+    # margins_sort = symmetric_candidate_margins(np.abs(corr_sort))
+
+    return corr_sort, sort_idx, x_sort, assign_mask
+
 
 # def leiden_cluster_k(adata, n_clusts, latent_key, low, high, n_neighbors=15, metric='euclidean', depth=0, maxDepth=6):
 #     if not latent_key + '_neighbors' in adata.uns.keys():
