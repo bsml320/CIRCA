@@ -19,7 +19,7 @@ CIRCA can be installed from the GitHub repository using Conda and pip. The provi
 **1. Clone the GitHub repository**
 
 ```bash
-git clone https://github.com/bsml320/CIRCA.git
+git clone https://github.com/tyler-lovelace1/CIRCA.git
 ```
 
 **2. Create and activate the Conda environment**
